@@ -13,6 +13,7 @@
 | huri.audio.out          | Audio             | binary |
 | huri.motion             | Motion            | binary |
 | huri.lips.face          | FaceWeights       | binary |
+| huri.status             | Status            | json   |
 
 `Voice` only travels between modules inside the server. `Emotion` does too
 (EMO -> EAG), and a client may subscribe to it to show what the server senses
@@ -25,6 +26,7 @@ from huri_events.face import FaceWeights
 from huri_events.motion import Motion
 from huri_events.question import PartialQuestion, RAGQuestion
 from huri_events.speech import Transcript, Voice
+from huri_events.status import Status
 from huri_events.text import Token
 
 __all__ = [
@@ -35,6 +37,7 @@ __all__ = [
     "Motion",
     "PartialQuestion",
     "RAGQuestion",
+    "Status",
     "Token",
     "Transcript",
     "Voice",

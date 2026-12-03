@@ -28,6 +28,7 @@ dependencies = [
 "huri.token" = "huri_events.text:Token"
 "huri.motion" = "huri_events.motion:Motion"
 "huri.lips.face" = "huri_events.face:FaceWeights"
+"huri.status" = "huri_events.status:Status"
 
 [tool.setuptools.packages.find]
 include = ["huri_events*"]
