@@ -11,6 +11,7 @@ from huri_events import (
     Motion,
     PartialQuestion,
     RAGQuestion,
+    Status,
     Token,
     Transcript,
     Voice,
@@ -30,6 +31,8 @@ def roundtrip(event):
         Token("Hel", False),
         Token("", True),
         BytesEvent(b"\x00\x01\x02\x03"),
+        Status("error", "module_failed", "rag failed: ConnectError", "rag"),
+        Status("warning", "memory_offline", "I can't use my memory right now."),
     ],
     ids=lambda e: type(e).__name__,
 )
@@ -92,6 +95,7 @@ def test_huri_events_registers_every_curated_topic():
         "huri.token",
         "huri.motion",
         "huri.lips.face",
+        "huri.status",
     }
     dists = {getattr(eps[name].dist, "name", None) for name in curated}
     assert dists == {"huri-events"}
