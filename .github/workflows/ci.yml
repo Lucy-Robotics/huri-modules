@@ -321,6 +321,9 @@ jobs:
         run: pytest -q --cov=packages --cov-branch --cov-report=term-missing:skip-covered --cov-fail-under=75
         env:
           HURI_PIPER_VOICE: /tmp/piper/en_US-lessac-medium.onnx
+      - name: critical-path coverage (fails under its floor in huri-core's docs/TESTING.md)
+        continue-on-error: ${{ matrix.canary }}
+        run: make coverage-critical
       - name: benchmarks vs the base branch, and vs the last release (report only)
         # `make bench-compare` (tests/benchmarks): this PR's benchmarks on the
         # base's packages and on this PR's, tables in the job summary, a mean

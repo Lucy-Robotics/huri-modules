@@ -14,6 +14,13 @@ ifdef HURI_CORE_PATH
 export MYPYPATH := $(HURI_CORE_PATH)
 endif
 
+CRITICAL_PATH = packages/huri-events/*,packages/huri-module-vad/*,packages/huri-module-stt/*,\
+packages/huri-module-tag/*,packages/huri-module-tts/*,packages/huri-module-mov/*,\
+packages/huri-module-emo/huri_emo/module.py,packages/huri-module-emo/huri_emo/aggregator.py,\
+packages/huri-module-rag/huri_rag/rag.py,packages/huri-module-rag/huri_rag/question_aggregator.py,\
+packages/huri-module-rag/huri_rag/qdrant_utils.py,packages/huri-module-rag/huri_rag/memory_maintenance.py
+CRITICAL_FLOOR = 75
+
 # Run every check even if an earlier one fails, then fail at the end if any did.
 lint:
 	@rc=0; \
@@ -46,6 +53,9 @@ BASE ?= origin/dev
 bench-compare:
 	scripts/bench_compare.sh "$(BASE)" "$(SUMMARY)" "$(RELEASE)"
 
+coverage-critical:
+	coverage report --include='$(CRITICAL_PATH)' --skip-covered --fail-under=$(CRITICAL_FLOOR)
+
 # Run lint and test even if lint fails, then fail at the end if either did.
 check:
 	@rc=0; \
@@ -53,4 +63,4 @@ check:
 	$(MAKE) --no-print-directory test || rc=1; \
 	exit $$rc
 
-.PHONY: lint format test check bench bench-compare
+.PHONY: lint format test check coverage-critical bench bench-compare
