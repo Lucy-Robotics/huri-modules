@@ -42,6 +42,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from huri_core.core.manifest import loads_toml
+from huri_core.core.plugins import PluginError, find_manifest
 
 # Distributions a curated package replaced. Left installed next to it, they
 # register its module names with other targets (huri-core then loads no module
@@ -344,6 +345,11 @@ def cmd_install(args: Any, fetch: Fetch, out: Callable[[str], None]) -> int:
 ENABLED_FILE = "modules.enabled"
 MODULE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:]*$")
 RESTART = ".huri-local/stop.sh && .huri-local/start.sh"
+# The modules ./install.sh plans itself (MODULE_NEEDS in scripts/install_local.sh):
+# its default plan brings them back, so they are the installer's, not the hub's.
+PLANNED = {"vad", "stt", "tag", "emo", "eag", "qag", "rag", "tts", "mov"}
+# What the client sends, when the server runs that module (as ./install.sh assumes).
+CLIENT_SENDS = {"vad": "huri.audio.in", "rag": "huri.question"}
 
 
 def _module_name(name: str) -> str:
@@ -461,6 +467,37 @@ def _restart(state: Path, out: Callable[[str], None]) -> None:
         )
 
 
+def _unfed(name: str, modules: List[str]) -> Optional[str]:
+    """The input topic of `name` that neither the client nor a module of
+    `modules` emits, as ./install.sh checks it; None when fed, or unknown."""
+    manifest = find_manifest(name)
+    if manifest is None:
+        return None
+    topic = manifest.input.topic
+    if any(CLIENT_SENDS.get(m) == topic for m in modules):
+        return None
+    for m in modules:
+        other = find_manifest(m)
+        if other is not None and other.output and other.output.topic == topic:
+            return None
+    return topic
+
+
+def _warn_unfed(name: str, modules: List[str]) -> None:
+    try:
+        topic = _unfed(name, modules)
+    # A malformed manifest (ManifestError), or two distributions registering one
+    # name (PluginError: stale ones, see REPLACED).
+    except (ValueError, PluginError) as e:
+        warn_stderr(f"warning: the pipeline of {name} is not checked: {e}")
+        return
+    if topic:
+        warn_stderr(
+            f"warning: {name} needs {topic}, which no module of HURI_MODULES "
+            f"({','.join(modules)}) emits: ./install.sh will refuse it until one does"
+        )
+
+
 def _enable(name: str, state: Path, out: Callable[[str], None]) -> None:
     installed = set().union(*installed_distributions().values())
     if name not in installed:
@@ -475,21 +512,31 @@ def _enable(name: str, state: Path, out: Callable[[str], None]) -> None:
     served = all(
         name in names or (name == "tts" and "tts_cosyvoice" in names) for names in lists
     )
-    if not listed and lists and served:
+    if listed and served:
+        out(f"{name} is already enabled")
+    elif lists and served and name in PLANNED:
         # Recorded, a later `disable` would take it from the installer's plan.
         out(f"{name} is already enabled by the install plan")
-    elif listed and served:
-        out(f"{name} is already enabled")
     else:
+        if lists and not served:
+            _warn_unfed(name, lists[0])
         if not listed:
             text = _read(path) or ""
             sep = "\n" if text and not text.endswith("\n") else ""
             _write(path, f"{text}{sep}{name}\n")
-        _edit_allow_lists(
-            state, lambda names: names if name in names else [*names, name]
-        )
-        out(f"Enabled {name}.")
-        _restart(state, out)
+        if lists and served:
+            # Served through ./install.sh --modules, which is not kept. Not
+            # checked: the installer accepted this set, if only via --modules.
+            out(
+                f"{name} is served already, now recorded in {path}: "
+                "./install.sh keeps it"
+            )
+        else:
+            _edit_allow_lists(
+                state, lambda names: names if name in names else [*names, name]
+            )
+            out(f"Enabled {name}.")
+            _restart(state, out)
     out(f"To use it in a session, add it {_client_config(name)}")
 
 
@@ -500,24 +547,35 @@ def cmd_enable(args: Any, fetch: Fetch, out: Callable[[str], None]) -> int:
 
 
 def cmd_disable(args: Any, fetch: Fetch, out: Callable[[str], None]) -> int:
-    # Only what `enable` recorded: a module of the install plan is the
-    # installer's, and ./install.sh would bring it back anyway.
+    # What `enable` recorded, or a hub module ./install.sh --modules added: a
+    # module the installer plans itself, its next run would bring back anyway.
     name = _module_name(args.module)
     state = state_dir()
     path = state / ENABLED_FILE
-    if name not in _enabled(path):
-        if any(name in names for names in _allow_lists(state)):
-            raise HubError(
-                f"{name!r} was not enabled by huri hub but by the install plan: "
-                "re-run ./install.sh --modules <the modules to keep> to leave it out"
+    listed = name in _enabled(path)
+    if not listed:
+        if not any(name in names for names in _allow_lists(state)):
+            raise HubError(f"{name!r} is not enabled")
+        if name in PLANNED or name == "tts_cosyvoice":
+            # ./install.sh serves its `tts` as tts_cosyvoice with that engine.
+            engine = (
+                " (tts with --tts-engine cosyvoice)" if name == "tts_cosyvoice" else ""
             )
-        raise HubError(f"{name!r} is not enabled")
-    lines = (_read(path) or "").splitlines(keepends=True)
-    _write(
-        path, "".join(line for line in lines if line.split("#", 1)[0].strip() != name)
-    )
+            raise HubError(
+                f"{name!r}{engine} was not enabled by huri hub but by the install "
+                "plan: re-run ./install.sh --modules <the modules to keep> to leave "
+                "it out"
+            )
+    else:
+        lines = (_read(path) or "").splitlines(keepends=True)
+        _write(
+            path,
+            "".join(line for line in lines if line.split("#", 1)[0].strip() != name),
+        )
     _edit_allow_lists(state, lambda names: [n for n in names if n != name])
     out(f"Disabled {name}.")
+    if not listed:
+        out("./install.sh --modules added it: leave it out of --modules next time")
     _restart(state, out)
     return 0
 
@@ -588,7 +646,11 @@ def main(
 
     for command, run, help_ in (
         ("enable", cmd_enable, "add an installed module to the server's HURI_MODULES"),
-        ("disable", cmd_disable, "remove a module `enable` added"),
+        (
+            "disable",
+            cmd_disable,
+            "remove a module `enable` added, or a hub module --modules added",
+        ),
     ):
         p = sub.add_parser(command, help=help_)
         p.add_argument("module", help="a module name")

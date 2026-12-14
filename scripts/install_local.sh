@@ -83,7 +83,7 @@ HURI_CORE_REF="${HURI_CORE_REF:-$(versions_get HURI_CORE_REF)}"
 HURI_CORE_PATH="${HURI_CORE_PATH:-}"
 # huri-cli: the reference client, installed unless --no-cli.
 HURI_CLI_PATH="${HURI_CLI_PATH:-}"
-# Set when no huri-cli release supports the installed core: verify warns.
+# Set when huri-cli could not be installed: verify warns, the client hint changes.
 CLI_UNAVAILABLE=0
 # The commit HURI_CORE_REF names, resolved by resolve_refs when installing
 # (never by --plan-only or --dry-run, which make no network call).
@@ -1546,6 +1546,20 @@ https://repo.radeon.com/rocm/apt/$ROCM_VERSION $codename main' \
     | ${sudo_cmd:+$sudo_cmd }tee /etc/apt/sources.list.d/rocm.list >/dev/null"
 }
 
+# pkg_installed <name> — true when $PKG_MGR reports <name> (or a package providing
+# it) installed. False when it cannot tell: the caller then installs it, a no-op
+# if present. Read-only, so deliberately not through run(): a dry run shows the
+# real plan.
+pkg_installed() {
+  # shellcheck disable=SC2016  # ${db:...} is dpkg-query's format, not ours
+  case "$PKG_MGR" in
+    apt)        have dpkg-query && [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" == installed ]] ;;
+    dnf|zypper) have rpm    && rpm -q --whatprovides "$1" >/dev/null 2>&1 ;;
+    pacman)     have pacman && pacman -T "$1" >/dev/null 2>&1 ;;
+    *)          return 1 ;;
+  esac
+}
+
 install_system_packages() {
   stage_enabled system || return 0
   (( SKIP_SYSTEM )) && { note "system packages skipped (--skip-system)"; return 0; }
@@ -1558,32 +1572,39 @@ install_system_packages() {
     return 0
   fi
 
-  # These packages are not optional — webrtcvad and the ROCm runtime are hard
-  # requirements — so a missing sudo has to stop the install, not warn and carry
-  # on until pip fails with something unrelated.
-  local sudo_cmd=""
-  [[ $EUID -ne 0 ]] && sudo_cmd="sudo"
-  if [[ -n "$sudo_cmd" ]]; then
-    if ! have sudo; then
-      die "no sudo and not root. Install these yourself, then re-run with --skip-system: ${pkgs[*]}"
-    elif ! sudo -n true 2>/dev/null; then
-      note "sudo will ask for your password"
+  local missing=() p
+  for p in "${pkgs[@]}"; do pkg_installed "$p" || missing+=("$p"); done
+
+  if (( ${#missing[@]} )); then
+    # These packages are not optional — webrtcvad and the ROCm runtime are hard
+    # requirements — so a missing sudo has to stop the install, not warn and carry
+    # on until pip fails with something unrelated.
+    local sudo_cmd=""
+    [[ $EUID -ne 0 ]] && sudo_cmd="sudo"
+    if [[ -n "$sudo_cmd" ]]; then
+      if ! have sudo; then
+        die "no sudo and not root. Install these yourself, then re-run with --skip-system: ${missing[*]}"
+      elif ! sudo -n true 2>/dev/null; then
+        note "sudo will ask for your password"
+      fi
     fi
+
+    [[ "$PKG_MGR" == "apt" && "$GPU_VENDOR" == "amd" ]] && add_rocm_apt_repo
+
+    info "  installing: ${missing[*]}"
+    case "$PKG_MGR" in
+      apt)    run ${sudo_cmd:+$sudo_cmd} apt-get update -qq
+              run ${sudo_cmd:+$sudo_cmd} env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" ;;
+      dnf)    run ${sudo_cmd:+$sudo_cmd} dnf install -y "${missing[@]}" ;;
+              # -Sy, not -S: without a synced database --needed can resolve against
+              # a stale index and fail on a package that does exist.
+      pacman) run ${sudo_cmd:+$sudo_cmd} pacman -Sy --needed --noconfirm "${missing[@]}" ;;
+      zypper) run ${sudo_cmd:+$sudo_cmd} zypper install -y "${missing[@]}" ;;
+    esac
+    ok "system packages ready"
+  else
+    ok "system packages already installed"
   fi
-
-  [[ "$PKG_MGR" == "apt" && "$GPU_VENDOR" == "amd" ]] && add_rocm_apt_repo
-
-  info "  installing: ${pkgs[*]}"
-  case "$PKG_MGR" in
-    apt)    run ${sudo_cmd:+$sudo_cmd} apt-get update -qq
-            run ${sudo_cmd:+$sudo_cmd} env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" ;;
-    dnf)    run ${sudo_cmd:+$sudo_cmd} dnf install -y "${pkgs[@]}" ;;
-            # -Sy, not -S: without a synced database --needed can resolve against
-            # a stale index and fail on a package that does exist.
-    pacman) run ${sudo_cmd:+$sudo_cmd} pacman -Sy --needed --noconfirm "${pkgs[@]}" ;;
-    zypper) run ${sudo_cmd:+$sudo_cmd} zypper install -y "${pkgs[@]}" ;;
-  esac
-  ok "system packages ready"
 
   # ROCm talks to the kernel through /dev/kfd and /dev/dri/renderD*. On Ubuntu
   # those are 0660 root:render, so group membership is a hard requirement there;
@@ -2619,13 +2640,15 @@ EOF
   fi
 }
 
-# How to talk to the server once it is up: huri-cli, or with --no-cli whatever
-# client the user brings, with the generated session.
+# How to talk to the server once it is up: huri-cli only when it got installed
+# (not --no-cli, not CLI_UNAVAILABLE); otherwise whatever client the user brings.
 client_command() {
-  if (( INSTALL_CLI )); then
-    echo "huri-cli --config config/client_local.generated.yaml"
-  else
+  if (( ! INSTALL_CLI )); then
     echo "<your client> with config/client_local.generated.yaml (huri-cli skipped: --no-cli)"
+  elif (( CLI_UNAVAILABLE )); then
+    echo "<your client> with config/client_local.generated.yaml (huri-cli not installed: no release fits this huri-core, or PyPI is unreachable; see .huri-local/install.log)"
+  else
+    echo "huri-cli --config config/client_local.generated.yaml"
   fi
 }
 
