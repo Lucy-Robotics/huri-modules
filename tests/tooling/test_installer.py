@@ -460,10 +460,14 @@ def test_every_package_manager_installs_zstd_for_ollama():
     assert all("zstd" in packages.split() for packages in lists)
 
 
-def plan_on(tmp_path, total_mb, free_mb, *flags):
-    """The --plan-only output on a faked CPU-only machine with that much RAM."""
+def plan_on(tmp_path, total_mb, free_mb, *flags, plan_env=None):
+    """The --plan-only output on a faked CPU-only machine with that much RAM;
+    plan_env seeds .huri-local/plan.env as an earlier run left it."""
     bin_dir, _ = fake_git(tmp_path)
     repo = installer_copy(tmp_path)
+    if plan_env is not None:
+        (repo / ".huri-local").mkdir()
+        (repo / ".huri-local" / "plan.env").write_text(plan_env)
     script = repo / "scripts" / "install_local.sh"
     head, tail = script.read_text().rsplit('main "$@"', 1)
     assert not tail.strip()
@@ -513,6 +517,8 @@ def test_the_user_picks_the_model_on_a_busy_machine(tmp_path):
 def test_an_unreadable_free_ram_falls_back_to_the_total(tmp_path):
     out = plan_on(tmp_path, 15360, 0)
     assert "ollama mistral:7b" in out
+    assert "left of 15.0 GiB total RAM" in out
+    assert "available RAM" not in out
     assert re.search(r"ram\s+11\.9 GiB needed / 15\.0 GiB total", out)
     assert "is free of" not in out
 
@@ -529,6 +535,43 @@ def test_a_user_selected_model_does_not_fit_in_the_free_ram(tmp_path):
     assert re.search(r"rag/llm\s+ollama qwen2\.5:14b.*user-selected", out)
     assert "only 8.0 GiB is free of the 16.3 GiB the plan needs" in out
     assert "left of 8.0 GiB available RAM" in out
+
+
+def test_a_re_run_keeps_the_recorded_model_on_a_busy_machine(tmp_path):
+    out = plan_on(tmp_path, 16384, 3584, plan_env="HURI_LLM_MODEL=mistral:7b\n")
+    assert re.search(r"rag/llm\s+ollama mistral:7b.*kept from the last plan", out)
+    assert "only 3.5 GiB is free of" in out
+
+
+def test_a_re_run_keeps_the_recorded_model_when_a_smaller_tier_fits_free_ram(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264, plan_env="HURI_LLM_MODEL=mistral:7b\n")
+    assert re.search(r"rag/llm\s+ollama mistral:7b.*kept from the last plan", out)
+    assert "llama3.2:3b" not in out
+
+
+def test_a_recorded_model_too_big_for_the_total_ram_is_re_picked(tmp_path):
+    out = plan_on(tmp_path, 16384, 3584, plan_env="HURI_LLM_MODEL=qwen2.5:14b\n")
+    assert re.search(r"rag/llm\s+ollama qwen2\.5:1\.5b.*smallest tier", out)
+    assert "qwen2.5:14b" not in out
+
+
+def test_llm_model_overrides_the_recorded_model(tmp_path):
+    out = plan_on(
+        tmp_path,
+        16384,
+        3584,
+        "--llm-model",
+        "llama3.2:3b",
+        plan_env="HURI_LLM_MODEL=mistral:7b\n",
+    )
+    assert re.search(r"rag/llm\s+ollama llama3\.2:3b.*user-selected", out)
+    assert "mistral:7b" not in out
+
+
+def test_an_unknown_recorded_model_is_not_kept(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264, plan_env="HURI_LLM_MODEL=foo\n")
+    assert re.search(r"rag/llm\s+ollama llama3\.2:3b", out)
+    assert "foo" not in out
 
 
 def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):

@@ -144,6 +144,11 @@ and therefore which Serve deployments exist. The **client** config must list the
 same module names — a client asking for a module the server did not register is
 rejected with a `session_error` naming both sets.
 
+On a CPU, the LLM tier is the largest that fits the RAM free when the plan is
+made. A re-run keeps the last plan's tier while it fits the total RAM, so a
+running HuRI does not shrink it; `--llm-model` picks another. A model outside
+the tiers, set by an earlier `--llm-model`, needs `--llm-model` again.
+
 `./install.sh --help` lists every flag.
 
 ## The curated modules

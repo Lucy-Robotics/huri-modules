@@ -1018,8 +1018,8 @@ plan() {
   (( FORCE_GESTURE )) && cpu_other=$(( cpu_other + RAM_GESTURE_CPU ))
   # Free RAM, not total: a busy machine must not get a tier that will OOM. Total
   # is the fallback where free RAM cannot be read (RAM_FREE_MB=0).
-  local ram_now=$RAM_FREE_MB
-  (( ram_now > 0 )) || ram_now=$RAM_TOTAL_MB
+  local ram_now=$RAM_FREE_MB ram_what="available"
+  (( ram_now > 0 )) || { ram_now=$RAM_TOTAL_MB; ram_what="total"; }
   local llm_ram_budget=$(( ram_now - cpu_other - 1024 ))   # 1 GiB margin
   (( llm_ram_budget < 0 )) && llm_ram_budget=0
 
@@ -1043,7 +1043,7 @@ plan() {
     else
       P_LLM_DEV="cpu"; P_LLM_RAM=$tram
       P_LLM_WHY="user-selected; served from RAM by Ollama"
-      (( tram > llm_ram_budget )) && P_LLM_WHY="user-selected; $(mb_to_gb $tram) GiB needed but only $(mb_to_gb $llm_ram_budget) GiB left of $(mb_to_gb $ram_now) GiB available RAM"
+      (( tram > llm_ram_budget )) && P_LLM_WHY="user-selected; $(mb_to_gb $tram) GiB needed but only $(mb_to_gb $llm_ram_budget) GiB left of $(mb_to_gb $ram_now) GiB $ram_what RAM"
     fi
   else
     for tier in "${LLM_TIERS[@]}"; do
@@ -1056,12 +1056,24 @@ plan() {
       fi
     done
     if [[ -z "$LLM_MODEL" ]]; then
+      # A re-run keeps the last plan's tier while it fits the total RAM: free
+      # RAM drops while HuRI/Ollama run, and that must not shrink the model.
+      local kept=""
+      [[ -r "$STATE_DIR/plan.env" ]] && kept="$(sed -n 's/^HURI_LLM_MODEL=//p' "$STATE_DIR/plan.env")"
+      for tier in "${LLM_TIERS[@]}"; do
+        IFS='|' read -r tag tvram tram <<<"$tier"
+        if [[ "$tag" == "$kept" ]] && (( RAM_TOTAL_MB - cpu_other - 1024 >= tram )); then
+          LLM_MODEL="$tag"; P_LLM_DEV="cpu"; P_LLM_RAM=$tram
+          P_LLM_WHY="no VRAM headroom; kept from the last plan, fits the $(mb_to_gb $RAM_TOTAL_MB) GiB total RAM"
+          break
+        fi
+      done
       # CPU inference: pick by the RAM left after the rest of the stack.
       for tier in "${LLM_TIERS[@]}"; do
         IFS='|' read -r tag tvram tram <<<"$tier"
-        if (( llm_ram_budget >= tram )); then
+        if [[ -z "$LLM_MODEL" ]] && (( llm_ram_budget >= tram )); then
           LLM_MODEL="$tag"; P_LLM_DEV="cpu"; P_LLM_RAM=$tram
-          P_LLM_WHY="no VRAM headroom; largest tier fitting the $(mb_to_gb $llm_ram_budget) GiB left of $(mb_to_gb $ram_now) GiB available RAM"
+          P_LLM_WHY="no VRAM headroom; largest tier fitting the $(mb_to_gb $llm_ram_budget) GiB left of $(mb_to_gb $ram_now) GiB $ram_what RAM"
           break
         fi
       done
