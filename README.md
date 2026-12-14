@@ -144,9 +144,11 @@ and therefore which Serve deployments exist. The **client** config must list the
 same module names — a client asking for a module the server did not register is
 rejected with a `session_error` naming both sets.
 
-The modules listed in `.huri-local/modules.enabled` (written by `huri hub enable`)
-are added to `HURI_MODULES`, with or without `--modules`. That is how a module
-you develop is served locally: `huri hub install ./servo --editable --enable`
+`--modules` is not kept: the next `./install.sh` without it plans the modules
+again. The modules listed in `.huri-local/modules.enabled` (written by
+`huri hub enable`) are added to `HURI_MODULES`, with or without `--modules`, so
+`huri hub enable <name>` is how a hub module stays across re-runs, and how a
+module you develop is served locally: `huri hub install ./servo --editable --enable`
 (see [Finding modules](#finding-modules-huri-hub)). Run it in the server's
 environment (a shell that sourced `.huri-local/env.sh`): it installs into the
 Python that runs it.
@@ -677,7 +679,7 @@ huri hub install stt                # pip-installs a verified module, not enable
 huri hub install servo --community  # an unreviewed one: only when asked explicitly
 huri hub install think --enable     # install, then add it to the server's HURI_MODULES
 huri hub enable think               # an installed module: .huri-local/modules.enabled + the generated config
-huri hub disable think              # undo `enable` (a module of the install plan stays: see --modules)
+huri hub disable think              # undo `enable` (a module the installer plans stays: see --modules)
 huri hub install ./servo --editable --enable  # your own module, installed in place and enabled
 ```
 

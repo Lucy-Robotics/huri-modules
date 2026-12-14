@@ -596,6 +596,18 @@ def test_an_unlisted_enabled_module_is_not_given_to_module_requirements(tmp_path
     assert out.stdout.strip() == "rag", out.stdout + out.stderr
 
 
+def test_the_hub_knows_the_modules_the_installer_plans():
+    # huri hub leaves these to ./install.sh (huri_hub.cli.PLANNED).
+    needs = re.search(
+        r"declare -A MODULE_NEEDS=\((.*?)\n\)", INSTALLER.read_text(), re.S
+    )
+    cli = (ROOT / "packages" / "huri-hub" / "huri_hub" / "cli.py").read_text()
+    planned = re.search(r"^PLANNED = \{(.*)\}$", cli, re.M).group(1)
+    assert set(re.findall(r"\[(\w+)\]=", needs.group(1))) == set(
+        re.findall(r'"(\w+)"', planned)
+    )
+
+
 FAKE_QUERY = """#!/bin/sh
 echo "$(basename "$0") $*" >>"{log}"
 for last; do :; done

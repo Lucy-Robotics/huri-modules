@@ -53,10 +53,15 @@ configuration `./install.sh` generated (`config/huri_local.generated.yaml`,
 `.huri-local/stop.sh && .huri-local/start.sh`. In a checkout not installed yet,
 it only writes `.huri-local/modules.enabled`, for `./install.sh` to include.
 The install is `HURI_STATE` (which `.huri-local/env.sh` exports), else the
-checkout whose `.venv` runs the command. `huri hub disable <name>` undoes
-`enable`; a module of the install plan is left out by re-running
-`./install.sh --modules ...` instead (`enable` records none, nor
-`tts_cosyvoice`: that is `tts` with `./install.sh --tts-engine cosyvoice`).
+checkout whose `.venv` runs the command. A hub module `./install.sh --modules`
+already serves is recorded too (`--modules` is not kept: the next run without it
+would drop it). `enable` warns when nothing in `HURI_MODULES` (nor the client)
+emits the module's input, which `./install.sh` refuses. `huri hub disable <name>`
+undoes `enable`, or removes a hub module `--modules` added; a module
+`./install.sh` plans itself (vad, stt, tag, emo, eag, qag, rag, tts, mov) is left
+out by re-running `./install.sh --modules ...` instead (`enable` records none of
+those it already serves, nor `tts_cosyvoice`: that is `tts` with
+`./install.sh --tts-engine cosyvoice`).
 `HURI_MODULES` in `.huri-local/plan.env` is the installer's record of its plan,
 informational: `enable` and `disable` leave it as it is. A session uses a
 module only when its client config names it: `enable` prints the snippet to add.

@@ -19,6 +19,9 @@ from huri_hub import cli
 from huri_hub import registry as reg
 from huri_hub import web
 
+from huri_core.core.manifest import ModuleManifest, Port
+from huri_core.core.plugins import PluginError
+
 REGISTRY_TEXT = """
 schema = 2
 
@@ -827,7 +830,33 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setenv("HURI_STATE", str(state))
     installed = {"huri-module-think": {"think"}, "huri-module-stt": {"stt"}}
     monkeypatch.setattr(cli, "installed_distributions", lambda: installed)
+    monkeypatch.setattr(cli, "find_manifest", MANIFESTS.get)
     return tmp_path
+
+
+def manifest(name, input, output=None):
+    out = Port(output, "huri_events.x:X") if output else None
+    return ModuleManifest(name, "", Port(input, "huri_events.x:X"), ">=0.5", out)
+
+
+# The manifests of the installed modules, by name (a module missing has none).
+MANIFESTS = {
+    "vad": manifest("vad", "huri.audio.in", "huri.speech"),
+    "stt": manifest("stt", "huri.speech", "huri.text"),
+    "rag": manifest("rag", "huri.question", "huri.answer"),
+    "think": manifest("think", "huri.question", "huri.motion"),
+    "think_say": manifest("think_say", "huri.question", "huri.audio.out"),
+    "think_stop": manifest("think_stop", "huri.audio.out"),
+}
+
+
+def serve(repo, modules):
+    """./install.sh generated its configuration with HURI_MODULES=modules."""
+    for path in (
+        repo / "config" / "huri_local.generated.yaml",
+        repo / ".huri-local" / "huri.env",
+    ):
+        path.write_text(path.read_text().replace('"vad,stt"', f'"{modules}"'))
 
 
 def fake_pip(monkeypatch):
@@ -1128,3 +1157,74 @@ def test_editable_without_enable_installs_only(capsys, monkeypatch, tmp_path):
     assert (
         code == 0 and "Installed, not enabled" in out and "huri hub enable servo" in out
     )
+
+
+def test_a_hub_module_the_install_plan_serves_is_recorded(capsys, server):
+    # Served because of ./install.sh --modules, which is not kept: without the
+    # record, the next ./install.sh would drop it.
+    serve(server, "vad,stt,think")
+    code, out = run(["enable", "think"], capsys)
+    assert code == 0 and "by the install plan" not in out
+    assert enabled(server) == ["think"]
+    assert allow_lists(server) == ("vad,stt,think",) * 2
+    assert "think is served already, now recorded in" in out and RESTART not in out
+
+
+def test_disabling_a_hub_module_the_install_plan_serves(capsys, server):
+    serve(server, "vad,stt,think")
+    code, out = run(["disable", "think"], capsys)
+    assert code == 0
+    assert allow_lists(server) == ("vad,stt",) * 2
+    assert "Disabled think." in out and "--modules" in out
+    assert f"Restart the server to apply it: {RESTART}" in out
+    assert not (server / ".huri-local" / "modules.enabled").exists()
+
+
+def install(monkeypatch, *names):
+    found = {name: {name} for name in names}
+    monkeypatch.setattr(cli, "installed_distributions", lambda: found)
+
+
+def test_enabling_a_module_nothing_feeds_warns(capsys, server, monkeypatch):
+    install(monkeypatch, "think_stop")
+    assert cli.main(["enable", "think_stop"], fetch=fetch) == 0
+    err = capsys.readouterr().err
+    assert "warning: think_stop needs huri.audio.out" in err
+    assert "./install.sh" in err
+    assert enabled(server) == ["think_stop"]
+
+
+@pytest.mark.parametrize(
+    "modules, name",
+    [
+        ("vad,stt,think_say", "think_stop"),  # a module of the set emits it
+        ("rag", "think"),  # the client sends questions to rag
+        ("vad,stt", "lights"),  # no manifest: nothing to check
+    ],
+)
+def test_enabling_a_module_something_feeds_does_not_warn(
+    capsys, server, monkeypatch, modules, name
+):
+    serve(server, modules)
+    install(monkeypatch, name)
+    assert cli.main(["enable", name], fetch=fetch) == 0
+    assert "warning" not in capsys.readouterr().err
+
+
+def test_the_tts_of_the_cosyvoice_engine_is_left_to_the_installer(capsys, server):
+    serve(server, "vad,stt,tts_cosyvoice")
+    assert cli.main(["disable", "tts_cosyvoice"], fetch=fetch) == 1
+    err = capsys.readouterr().err
+    assert "./install.sh --modules" in err and "--tts-engine cosyvoice" in err
+    assert allow_lists(server) == ("vad,stt,tts_cosyvoice",) * 2
+
+
+def test_a_manifest_that_cannot_be_read_is_a_warning(capsys, server, monkeypatch):
+    # Two distributions registering one name: huri-core refuses to pick one.
+    def clash(name):
+        raise PluginError(f"module {name!r} is registered twice")
+
+    monkeypatch.setattr(cli, "find_manifest", clash)
+    assert cli.main(["enable", "think"], fetch=fetch) == 0
+    assert "warning: the pipeline of think is not checked" in capsys.readouterr().err
+    assert enabled(server) == ["think"]
