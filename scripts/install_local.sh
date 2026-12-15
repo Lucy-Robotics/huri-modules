@@ -250,8 +250,11 @@ no Ollama/Qdrant is installed for it, and it costs no local VRAM/RAM)
       --force-emo         Keep prosody/emotion even when RAM is tight
       --modules LIST      Explicit module allow-list instead of the planned one,
                           e.g. --modules vad,stt,tag,qag,rag  (text pipeline) or
-                          --modules rag (text in, text out). Subset of:
-                          vad,stt,tag,emo,eag,qag,rag,tts,mov
+                          --modules rag (text in, text out). Any module
+                          of registry.toml (tts_cosyvoice through --tts-engine);
+                          hub modules get no budget or model. The modules in
+                          .huri-local/modules.enabled (huri hub enable) are
+                          added to the list, or to the planned one without it
       --stt-device D      gpu | cpu — override where speech-to-text runs
 
 Install
@@ -285,6 +288,7 @@ Outputs
   .huri-local/                    plan.env, env.sh, start.sh, stop.sh, status.sh
   config/huri_local.generated.yaml       Ray Serve config for this machine
   config/client_local.generated.yaml     matching client config
+  (read) .huri-local/modules.enabled     modules added to the plan by huri hub
 USAGE
 }
 
@@ -488,14 +492,28 @@ declare -A MODULE_NEEDS=(
   [qag]="tag rag" [rag]="" [tts]="rag" [mov]="tts"
 )
 module_set_problems() { # "a,b,c" -> one line per missing module, none if it answers
-  local set=",$1," m need
+  local set=",$1," m need topic o
   local -a mods
   IFS=',' read -r -a mods <<<"$1"
   (( ${#mods[@]} )) || { echo "  no module: rag is the one that answers"; return; }
   for m in "${mods[@]}"; do
-    for need in ${MODULE_NEEDS[$m]}; do
-      [[ "$set" == *",$need,"* ]] || echo "  $m needs $need"
+    if [[ -n "${MODULE_NEEDS[$m]+set}" ]]; then
+      for need in ${MODULE_NEEDS[$m]}; do
+        [[ "$set" == *",$need,"* ]] || echo "  $m needs $need"
+      done
+      continue
+    fi
+    # A hub module: its input must come from a module of the set or the client
+    # (which sends what client_config says: audio with vad, questions with rag).
+    topic="$(manifest_port "$m" input)"
+    [[ -z "$topic" ]] && continue
+    [[ "$topic" == huri.audio.in && "$set" == *",vad,"* ]] && continue
+    [[ "$topic" == huri.question && "$set" == *",rag,"* ]] && continue
+    local fed=0
+    for o in "${mods[@]}"; do
+      [[ "$(manifest_port "$o" output)" == "$topic" ]] && { fed=1; break; }
     done
+    (( fed )) || echo "  $m needs $topic, which no module of this set emits"
   done
 }
 served_modules() { # P_MODULES with the engine's TTS module name
@@ -503,6 +521,45 @@ served_modules() { # P_MODULES with the engine's TTS module name
   IFS=',' read -r -a mods <<<"$P_MODULES"
   for m in "${mods[@]}"; do [[ "$m" == "tts" ]] && m="$(tts_module)"; out+=("$m"); done
   (IFS=,; echo "${out[*]}")
+}
+
+# The modules `huri hub enable` recorded (shared contract with huri-hub): one
+# name per line, blank lines and # comments ignored. Dies naming a bad line.
+ENABLED_FILE=".huri-local/modules.enabled"
+enabled_modules() {
+  local line n=0
+  [[ -f "$REPO_ROOT/$ENABLED_FILE" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    line="$(sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$line")"
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_.:]*$ ]] ||
+      die "$ENABLED_FILE line $n: '$line' is not a module name (one per line)"
+    echo "$line"
+  done <"$REPO_ROOT/$ENABLED_FILE"
+}
+served_modules_listed() { # served_modules without what no packages/ dir has
+  local m
+  for m in $(served_modules | tr ',' ' '); do
+    [[ ",$P_UNLISTED," == *",$m,"* ]] || echo "$m"
+  done | paste -sd,
+}
+
+# shortcut: every registry module is a packages/ package of this repo (source =
+# path, true for all 18 today); a git/submodule source would fail later in
+# module_requirements.py; handle it when the first one is listed.
+registry_modules() { # every [[module]] name of registry.toml
+  awk '/^\[/ { inb = ($0 == "[[module]]") } inb && /^name = / { sub(/ *#.*/, ""); gsub(/^name = "|"$/, ""); print }' \
+    "$REPO_ROOT/registry.toml"
+}
+manifest_port() { # <module> input|output -> that port's topic, empty when it has none
+  local f
+  for f in "$REPO_ROOT"/packages/*/*/huri_module.toml \
+           "$REPO_ROOT"/packages/*/*/manifests/*/huri_module.toml; do
+    grep -sqx "name = \"$1\"" "$f" || continue
+    sed -n "s/^$2 = { topic = \"\([^\"]*\)\".*/\1/p" "$f"
+    return
+  done
 }
 
 # --- ROCm helpers ------------------------------------------------------------
@@ -1017,7 +1074,11 @@ plan() {
   local cpu_other=$(( RAM_BASE + RAM_STT[$STT_SIZE] + RAM_EMO_PER_SESSION ))
   (( FORCE_TTS ))     && cpu_other=$(( cpu_other + RAM_TTS_CPU ))
   (( FORCE_GESTURE )) && cpu_other=$(( cpu_other + RAM_GESTURE_CPU ))
-  local llm_ram_budget=$(( RAM_TOTAL_MB - cpu_other - 1024 ))   # 1 GiB margin
+  # Free RAM, not total: a busy machine must not get a tier that will OOM. Total
+  # is the fallback where free RAM cannot be read (RAM_FREE_MB=0).
+  local ram_now=$RAM_FREE_MB ram_what="available"
+  (( ram_now > 0 )) || { ram_now=$RAM_TOTAL_MB; ram_what="total"; }
+  local llm_ram_budget=$(( ram_now - cpu_other - 1024 ))   # 1 GiB margin
   (( llm_ram_budget < 0 )) && llm_ram_budget=0
 
   if (( LLM_REMOTE )); then
@@ -1040,7 +1101,7 @@ plan() {
     else
       P_LLM_DEV="cpu"; P_LLM_RAM=$tram
       P_LLM_WHY="user-selected; served from RAM by Ollama"
-      (( tram > llm_ram_budget )) && P_LLM_WHY="user-selected; $(mb_to_gb $tram) GiB needed but only $(mb_to_gb $llm_ram_budget) GiB spare RAM"
+      (( tram > llm_ram_budget )) && P_LLM_WHY="user-selected; $(mb_to_gb $tram) GiB needed but only $(mb_to_gb $llm_ram_budget) GiB left of $(mb_to_gb $ram_now) GiB $ram_what RAM"
     fi
   else
     for tier in "${LLM_TIERS[@]}"; do
@@ -1053,15 +1114,34 @@ plan() {
       fi
     done
     if [[ -z "$LLM_MODEL" ]]; then
-      # CPU inference: pick by the RAM left after the rest of the stack.
+      # A re-run keeps the last plan's tier while it fits the total RAM: free
+      # RAM drops while HuRI/Ollama run, and that must not shrink the model.
+      local kept=""
+      [[ -r "$STATE_DIR/plan.env" ]] && kept="$(sed -n 's/^HURI_LLM_MODEL=//p' "$STATE_DIR/plan.env")"
       for tier in "${LLM_TIERS[@]}"; do
         IFS='|' read -r tag tvram tram <<<"$tier"
-        if (( llm_ram_budget >= tram )); then
+        if [[ "$tag" == "$kept" ]] && (( RAM_TOTAL_MB - cpu_other - 1024 >= tram )); then
           LLM_MODEL="$tag"; P_LLM_DEV="cpu"; P_LLM_RAM=$tram
-          P_LLM_WHY="no VRAM headroom; largest tier fitting $(mb_to_gb $llm_ram_budget) GiB spare RAM"
+          P_LLM_WHY="no VRAM headroom; kept from the last plan, fits the $(mb_to_gb $RAM_TOTAL_MB) GiB total RAM"
           break
         fi
       done
+      # CPU inference: pick by the RAM left after the rest of the stack.
+      for tier in "${LLM_TIERS[@]}"; do
+        IFS='|' read -r tag tvram tram <<<"$tier"
+        if [[ -z "$LLM_MODEL" ]] && (( llm_ram_budget >= tram )); then
+          LLM_MODEL="$tag"; P_LLM_DEV="cpu"; P_LLM_RAM=$tram
+          P_LLM_WHY="no VRAM headroom; largest tier fitting the $(mb_to_gb $llm_ram_budget) GiB left of $(mb_to_gb $ram_now) GiB $ram_what RAM"
+          break
+        fi
+      done
+      # Busy but big enough: keep the smallest tier rather than blocking the
+      # plan; the ram row below warns that free RAM is short.
+      IFS='|' read -r tag tvram tram <<<"${LLM_TIERS[-1]}"
+      if [[ -z "$LLM_MODEL" ]] && (( RAM_TOTAL_MB - cpu_other - 1024 >= tram )); then
+        LLM_MODEL="$tag"; P_LLM_DEV="cpu"; P_LLM_RAM=$tram
+        P_LLM_WHY="no VRAM headroom; smallest tier; $(mb_to_gb $ram_now) GiB available RAM is short"
+      fi
     fi
   fi
   # Embeddings: served by the same local Ollama, or by the remote endpoint.
@@ -1152,21 +1232,45 @@ plan() {
     esac
   fi
 
-  if [[ -n "$MODULES_OVERRIDE" ]]; then
-    local known="vad stt tag emo eag qag rag tts mov" m bad=()
-    local -a wanted=()
-    IFS=',' read -r -a wanted <<<"$MODULES_OVERRIDE"
-    for m in "${wanted[@]}"; do
+  local -a enabled=()
+  local enabled_text
+  enabled_text="$(enabled_modules)" || exit 1  # die inside $() only ends the subshell
+  [[ -n "$enabled_text" ]] && mapfile -t enabled <<<"$enabled_text"
+  P_UNLISTED=""
+  if [[ -n "$MODULES_OVERRIDE" || ${#enabled[@]} -gt 0 ]]; then
+    local known m bad=() src="--modules"
+    known="$(registry_modules | tr '\n' ' ')"
+    known="${known% }"
+    local -a asked=() wanted=()
+    IFS=',' read -r -a asked <<<"${MODULES_OVERRIDE:-$P_MODULES}"
+    for m in "${asked[@]}"; do
       m="${m// /}"
       [[ -z "$m" ]] && continue
       [[ " $known " == *" $m "* ]] || bad+=("$m")
     done
     (( ${#bad[@]} )) && die "--modules lists unknown module(s): ${bad[*]}. Known: $known"
-    P_MODULES="$(IFS=,; echo "${wanted[*]// /}")"
-    P_MODULES="$(echo "$P_MODULES" | tr -s ',' | sed 's/^,//; s/,$//')"
+    [[ ",${MODULES_OVERRIDE// /}," == *",tts_cosyvoice,"* ]] &&
+      die "--modules: tts_cosyvoice is not listed by name, use tts with --tts-engine cosyvoice"
+    mapfile -t enabled < <(printf '%s\n' "${enabled[@]}" | awk 'NF && !seen[$0]++')
+    for m in "${enabled[@]}"; do
+      [[ "$m" == tts_cosyvoice ]] &&
+        die "$ENABLED_FILE: tts_cosyvoice is not listed by name, use tts with --tts-engine cosyvoice"
+      [[ " $known " == *" $m "* ]] || P_UNLISTED="${P_UNLISTED:+$P_UNLISTED,}$m"
+    done
+    [[ ${#enabled[@]} -gt 0 ]] && src="$ENABLED_FILE"
+    [[ ${#enabled[@]} -gt 0 && -n "$MODULES_OVERRIDE" ]] && src="--modules and $ENABLED_FILE"
+    # dedupe in order: --modules (or the planned set) first, then the enabled ones
+    mapfile -t wanted < <(printf '%s\n' "${asked[@]// /}" "${enabled[@]}" | awk 'NF && !seen[$0]++')
+    P_MODULES="$(IFS=,; echo "${wanted[*]}")"
+    [[ -n "$P_UNLISTED" ]] &&
+      note "$P_UNLISTED not in registry.toml: kept in HURI_MODULES, not checked"
     local problems
     problems="$(module_set_problems "$P_MODULES")"
-    [[ -n "$problems" ]] && die "--modules $P_MODULES cannot answer:
+    for m in "${enabled[@]}"; do
+      [[ "$problems" == *"  $m needs"* ]] &&
+        problems+=$'\n'"  ($m comes from $ENABLED_FILE)"
+    done
+    [[ -n "$problems" ]] && die "$src $P_MODULES cannot answer:
 $problems
 e.g. --modules rag (text), vad,stt,tag,qag,rag (voice), add emo,eag for the
 emotion and tts (then mov) to hear the answer"
@@ -1176,7 +1280,9 @@ emotion and tts (then mov) to hear the answer"
       local name="${m%%:*}" dev flag="${m##*:}" why
       m="${m#*:}"; dev="P_${m%%:*}_DEV"; why="P_${m%%:*}_WHY"
       if [[ ",$P_MODULES," == *",$name,"* && "${!dev}" == "off" ]]; then
-        die "--modules lists $name, but the plan turned it off on this machine (${!why}): add --force-$flag to keep it"
+        local hint=""
+        [[ "$src" == *modules.enabled* ]] && hint=", or huri hub disable $name"
+        die "$src lists $name, but the plan turned it off on this machine (${!why}): add --force-$flag to keep it$hint"
       fi
     done
     # Keep the device plan consistent with the explicit list, so the budgets and
@@ -1321,8 +1427,23 @@ report_plan() {
   printf '    %-22s %s\n' "modules registered" "$(served_modules)"
   printf '    %-22s %s\n' "client" "$( ((INSTALL_CLI)) \
     && echo "huri-cli ($(cli_source))" || echo "none (--no-cli)")"
-  printf '    %-22s %s GiB needed / %s GiB present\n' "ram" "$(mb_to_gb $P_RAM_NEED)" "$(mb_to_gb $RAM_TOTAL_MB)"
+  # RAM_FREE_MB=0 means the free RAM could not be read: show the total only.
+  if (( RAM_FREE_MB > 0 )); then
+    printf '    %-22s %s GiB needed / %s GiB available (%s GiB total)\n' "ram" \
+      "$(mb_to_gb $P_RAM_NEED)" "$(mb_to_gb $RAM_FREE_MB)" "$(mb_to_gb $RAM_TOTAL_MB)"
+  else
+    printf '    %-22s %s GiB needed / %s GiB total\n' "ram" \
+      "$(mb_to_gb $P_RAM_NEED)" "$(mb_to_gb $RAM_TOTAL_MB)"
+  fi
   printf '    %-22s %s GiB needed / %s GiB free\n' "disk" "$(mb_to_gb $P_DISK_NEED)" "$(mb_to_gb $DISK_FREE_MB)"
+  if (( RAM_FREE_MB > 0 && RAM_FREE_MB < P_RAM_NEED )); then
+    warn "only $(mb_to_gb $RAM_FREE_MB) GiB is free of the $(mb_to_gb $P_RAM_NEED) GiB the plan needs"
+    if [[ "$P_LLM_DEV" == "cpu" && "$LLM_MODEL" != "qwen2.5:1.5b" ]]; then
+      note "close other applications, or pass a smaller --llm-model (e.g. --llm-model qwen2.5:1.5b)"
+    else
+      note "close other applications"
+    fi
+  fi
   if [[ "$GPU_VENDOR" != "none" ]]; then
     printf '    %-22s ray --num-gpus=%s · fractions tts=%s gesture=%s stt=%s\n' \
       "gpu scheduling" "$P_RAY_GPUS" "$P_TTS_FRAC" "$P_GES_FRAC" "$P_STT_FRAC"
@@ -1464,6 +1585,20 @@ https://repo.radeon.com/rocm/apt/$ROCM_VERSION $codename main' \
     | ${sudo_cmd:+$sudo_cmd }tee /etc/apt/sources.list.d/rocm.list >/dev/null"
 }
 
+# pkg_installed <name> — true when $PKG_MGR reports <name> (or a package providing
+# it) installed. False when it cannot tell: the caller then installs it, a no-op
+# if present. Read-only, so deliberately not through run(): a dry run shows the
+# real plan.
+pkg_installed() {
+  # shellcheck disable=SC2016  # ${db:...} is dpkg-query's format, not ours
+  case "$PKG_MGR" in
+    apt)        have dpkg-query && [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" == installed ]] ;;
+    dnf|zypper) have rpm    && rpm -q --whatprovides "$1" >/dev/null 2>&1 ;;
+    pacman)     have pacman && pacman -T "$1" >/dev/null 2>&1 ;;
+    *)          return 1 ;;
+  esac
+}
+
 install_system_packages() {
   stage_enabled system || return 0
   (( SKIP_SYSTEM )) && { note "system packages skipped (--skip-system)"; return 0; }
@@ -1476,32 +1611,39 @@ install_system_packages() {
     return 0
   fi
 
-  # These packages are not optional — webrtcvad and the ROCm runtime are hard
-  # requirements — so a missing sudo has to stop the install, not warn and carry
-  # on until pip fails with something unrelated.
-  local sudo_cmd=""
-  [[ $EUID -ne 0 ]] && sudo_cmd="sudo"
-  if [[ -n "$sudo_cmd" ]]; then
-    if ! have sudo; then
-      die "no sudo and not root. Install these yourself, then re-run with --skip-system: ${pkgs[*]}"
-    elif ! sudo -n true 2>/dev/null; then
-      note "sudo will ask for your password"
+  local missing=() p
+  for p in "${pkgs[@]}"; do pkg_installed "$p" || missing+=("$p"); done
+
+  if (( ${#missing[@]} )); then
+    # These packages are not optional — webrtcvad and the ROCm runtime are hard
+    # requirements — so a missing sudo has to stop the install, not warn and carry
+    # on until pip fails with something unrelated.
+    local sudo_cmd=""
+    [[ $EUID -ne 0 ]] && sudo_cmd="sudo"
+    if [[ -n "$sudo_cmd" ]]; then
+      if ! have sudo; then
+        die "no sudo and not root. Install these yourself, then re-run with --skip-system: ${missing[*]}"
+      elif ! sudo -n true 2>/dev/null; then
+        note "sudo will ask for your password"
+      fi
     fi
+
+    [[ "$PKG_MGR" == "apt" && "$GPU_VENDOR" == "amd" ]] && add_rocm_apt_repo
+
+    info "  installing: ${missing[*]}"
+    case "$PKG_MGR" in
+      apt)    run ${sudo_cmd:+$sudo_cmd} apt-get update -qq
+              run ${sudo_cmd:+$sudo_cmd} env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" ;;
+      dnf)    run ${sudo_cmd:+$sudo_cmd} dnf install -y "${missing[@]}" ;;
+              # -Sy, not -S: without a synced database --needed can resolve against
+              # a stale index and fail on a package that does exist.
+      pacman) run ${sudo_cmd:+$sudo_cmd} pacman -Sy --needed --noconfirm "${missing[@]}" ;;
+      zypper) run ${sudo_cmd:+$sudo_cmd} zypper install -y "${missing[@]}" ;;
+    esac
+    ok "system packages ready"
+  else
+    ok "system packages already installed"
   fi
-
-  [[ "$PKG_MGR" == "apt" && "$GPU_VENDOR" == "amd" ]] && add_rocm_apt_repo
-
-  info "  installing: ${pkgs[*]}"
-  case "$PKG_MGR" in
-    apt)    run ${sudo_cmd:+$sudo_cmd} apt-get update -qq
-            run ${sudo_cmd:+$sudo_cmd} env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" ;;
-    dnf)    run ${sudo_cmd:+$sudo_cmd} dnf install -y "${pkgs[@]}" ;;
-            # -Sy, not -S: without a synced database --needed can resolve against
-            # a stale index and fail on a package that does exist.
-    pacman) run ${sudo_cmd:+$sudo_cmd} pacman -Sy --needed --noconfirm "${pkgs[@]}" ;;
-    zypper) run ${sudo_cmd:+$sudo_cmd} zypper install -y "${pkgs[@]}" ;;
-  esac
-  ok "system packages ready"
 
   # ROCm talks to the kernel through /dev/kfd and /dev/dri/renderD*. On Ubuntu
   # those are 0660 root:render, so group membership is a hard requirement there;
@@ -1607,7 +1749,7 @@ install_python_deps() {
   [[ "$GPU_VENDOR" == "nvidia" || "$GPU_VENDOR" == "amd" ]] && variant="$GPU_VENDOR"
   local modules_req="$STATE_DIR/requirements-modules.generated.txt" merged
   if ! merged="$("$PY_BIN" "$REPO_ROOT/scripts/module_requirements.py" \
-                  --variant "$variant" --modules "$(served_modules)" 2>&1)"; then
+                  --variant "$variant" --modules "$(served_modules_listed)" 2>&1)"; then
     err "the planned modules cannot be installed together on this $variant host:"
     local line
     while IFS= read -r line; do note "$line"; done <<<"$merged"
@@ -1743,7 +1885,7 @@ install_python_deps() {
   # 7. The planned modules' own requirements for this hardware (merged above).
   #    Mostly satisfied by the steps before; what it adds is that the module
   #    packages are the reference for their dependencies.
-  info "  module requirements ($variant: $(served_modules))"
+  info "  module requirements ($variant: $(served_modules_listed))"
   local idx=()
   [[ "$variant" == "nvidia" ]] \
     && idx=(--extra-index-url "$TORCH_CUDA_INDEX" --extra-index-url https://pypi.ngc.nvidia.com)
@@ -2111,9 +2253,31 @@ install_services() {
 # are the ones the server enables (HURI_MODULES), and only the topics they
 # consume (send) and emit (subscribe). The server refuses a session that names
 # a module it does not run or subscribes to a topic nobody emits.
+# A hub module (not curated) comes in with its name only; its input is fed by
+# the bus (module_set_problems checked it), and its output is subscribed when
+# huri-cli can show it. One the server would refuse or that would double the
+# voice is left as a comment for the operator.
 client_config() {
   local planned=",$P_MODULES,"
   in_plan() { [[ "$planned" == *",$1,"* ]]; }
+  local -a hub=() left=()
+  local m topic
+  for m in ${P_MODULES//,/ }; do
+    [[ -n "${MODULE_NEEDS[$m]+set}" ]] && continue
+    if [[ ",${P_UNLISTED:-}," == *",$m,"* ]]; then
+      # No manifest: an unfed input would make the server refuse the session.
+      left+=("$m: not in registry.toml, add it by hand")
+    elif [[ "$m" == tts_phonemes ]] && in_plan tts; then
+      # Wired instead of tts: both would speak every answer.
+      left+=("$m: replaces tts, swap it for tts by hand")
+    elif [[ "$m" == think_say ]] && ! { in_plan tts && [[ "$TTS_ENGINE" == piper ]]; }; then
+      # It raises at session start without a voice; HURI_PIPER_VOICE is set
+      # for a Piper tts only (generate_configs).
+      left+=("$m: needs a Piper voice (args: {voice: <path.onnx>}), add it by hand")
+    else
+      hub+=("$m")
+    fi
+  done
   echo "# Client config generated by scripts/install_local.sh — modules match"
   echo "# HURI_MODULES in config/huri_local.generated.yaml ($(served_modules))."
   echo "huri_url: ws://localhost:8000/session"
@@ -2124,11 +2288,39 @@ client_config() {
   in_plan vad && send+=(huri.audio.in)
   in_plan rag && send+=(huri.question)
   echo "send: [$(IFS=,; echo "${send[*]}" | sed 's/,/, /g')]"
+  # A hub module fed only by one left out above would make the server refuse
+  # the session (check_session): leave it out too, until nothing changes.
+  # shortcut: one input per manifest (manifest_port), true of all of them today.
+  local changed=$(( ${#hub[@]} > 0 )) produced o
+  local -a kept
+  while (( changed )); do
+    changed=0; produced=" ${send[*]} "; kept=()
+    for o in ${P_MODULES//,/ }; do
+      [[ -n "${MODULE_NEEDS[$o]+set}" || " ${hub[*]} " == *" $o "* ]] &&
+        produced+="$(manifest_port "$o" output) "
+    done
+    for m in "${hub[@]}"; do
+      topic="$(manifest_port "$m" input)"
+      if [[ -z "$topic" || "$produced" == *" $topic "* ]]; then  # no input: needs nothing
+        kept+=("$m")
+      else
+        left+=("$m: its input $topic only comes from a module left out above")
+        changed=1
+      fi
+    done
+    hub=("${kept[@]}")
+  done
   # huri.question is what the server understood, printed by huri-cli as "<< ...".
   in_plan qag && subscribe+=(huri.question)
   in_plan rag && subscribe+=(huri.token)
   in_plan tts && subscribe+=(huri.audio.out)
   in_plan mov && subscribe+=(huri.motion)
+  for m in "${hub[@]}"; do
+    topic="$(manifest_port "$m" output)"
+    # HuRI-CLI huri_cli/main.py RECEIVERS: it refuses any other subscribed topic.
+    [[ " huri.audio.out huri.motion huri.question huri.token " == *" $topic "* ]] || continue
+    [[ " ${subscribe[*]} " == *" $topic "* ]] || subscribe+=("$topic")
+  done
   echo "subscribe: [$(IFS=,; echo "${subscribe[*]}" | sed 's/,/, /g')]"
   echo
   if in_plan vad; then
@@ -2145,7 +2337,7 @@ client_config() {
   echo "  audio_in:"
   echo "    sample_rate: 16000"
   echo "    frame_duration: 0.030"
-  if in_plan tts; then
+  if [[ " ${subscribe[*]} " == *" huri.audio.out "* ]]; then
     echo "  audio_out:"
     echo "    incoming_sample_rate: \${cli.audio_in.sample_rate}"
     echo "    sample_rate: 44100"
@@ -2223,6 +2415,11 @@ client_config() {
     echo "    name: mov"
     echo "    logging: INFO"
   fi
+  for m in "${hub[@]}"; do
+    echo "  $m:"
+    echo "    name: $m"
+  done
+  for m in "${left[@]}"; do echo "  # $m"; done
 }
 
 generate_configs() {
@@ -2544,6 +2741,11 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 "
   fi
 
+  # %q: the values land in a sourced file. Empty URL = local SentenceTransformer.
+  local embed_export
+  embed_export="$(printf 'export HURI_EMBED_MODEL=%q\nexport HURI_EMBED_URL=%q' \
+    "$EMBED_MODEL" "$EMBED_URL_EFF")"
+
   write_file "$STATE_DIR/env.sh" <<EOF
 # shellcheck shell=bash
 # Source this for a shell configured exactly like a Serve replica:
@@ -2552,6 +2754,8 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 #     python -m huri_rag.ingestion --help     # feed the RAG memory
 export HURI_ROOT="$REPO_ROOT"
 export HURI_STATE="$STATE_DIR"
+# The embedding model/endpoint the Serve config's rag uses, for ingestion.
+$embed_export
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
 
