@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -239,6 +240,8 @@ def installer_copy(tmp_path, versions=None):
         shutil.copy(ROOT / "versions.env", repo)
     else:
         (repo / "versions.env").write_text(versions)
+    shutil.copy(ROOT / "registry.toml", repo)  # plan() reads both with --modules
+    (repo / "packages").symlink_to(ROOT / "packages")
     return repo
 
 
@@ -460,20 +463,24 @@ def test_every_package_manager_installs_zstd_for_ollama():
     assert all("zstd" in packages.split() for packages in lists)
 
 
-def plan_on(tmp_path, total_mb, free_mb, *flags):
-    """The --plan-only output on a faked CPU-only machine with that much RAM."""
+def plan_modules(tmp_path, *flags, enabled=None):
+    """--plan-only on a faked CPU-only machine; the process, whatever its exit.
+    enabled: the text of .huri-local/modules.enabled, absent when None."""
     bin_dir, _ = fake_git(tmp_path)
     repo = installer_copy(tmp_path)
     script = repo / "scripts" / "install_local.sh"
     head, tail = script.read_text().rsplit('main "$@"', 1)
     assert not tail.strip()
     fakes = (
-        f"detect_host() {{ CPU_CORES=8; RAM_TOTAL_MB={total_mb}; "
-        f"RAM_FREE_MB={free_mb}; DISK_FREE_MB=500000; }}\n"
+        "detect_host() { CPU_CORES=8; RAM_TOTAL_MB=32768; "
+        "RAM_FREE_MB=30000; DISK_FREE_MB=500000; }\n"
         f'detect_python() {{ PY_BIN="{sys.executable}"; PY_VERSION=3.12.0; }}\n'
         'detect_tools() { HAS_DOCKER=""; HAS_OLLAMA=0; }\n'
     )
     script.write_text(head + fakes + 'main "$@"\n')
+    if enabled is not None:
+        (repo / ".huri-local").mkdir()
+        (repo / ".huri-local" / "modules.enabled").write_text(enabled)
     out = subprocess.run(
         [str(repo / "install.sh"), "--plan-only", "--profile", "cpu", *flags],
         cwd=repo,
@@ -483,43 +490,122 @@ def plan_on(tmp_path, total_mb, free_mb, *flags):
         text=True,
         timeout=60,
     )
+    out.repo = repo
+    return out
+
+
+def served(out):
     assert out.returncode == 0, out.stdout + out.stderr
-    return out.stdout
+    plan = (out.repo / ".huri-local" / "plan.env").read_text()
+    return re.search(r"^HURI_MODULES=(.*)$", plan, re.M).group(1)
 
 
-def test_the_machine_has_the_ram_but_it_is_in_use(tmp_path):
-    out = plan_on(tmp_path, 15360, 3584)
-    assert "ollama mistral:7b" in out
-    assert "only 3.5 GiB is free of the 11.9 GiB the plan needs" in out
-    assert "close other applications" in out and "--llm-model" in out
+def test_a_hub_module_in_modules(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,tag,qag,rag,think")
+    assert served(out) == "vad,stt,tag,qag,rag,think"
 
 
-def test_enough_ram_is_free(tmp_path):
-    out = plan_on(tmp_path, 15360, 14336)
-    assert "ollama mistral:7b" in out
-    assert re.search(r"ram\s+11\.9 GiB needed / 14\.0 GiB available", out)
-    assert "is free of" not in out
+def test_a_registry_module_that_is_not_installed(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,tag,qag,rag,tts,lips")
+    assert served(out) == "vad,stt,tag,qag,rag,tts,lips"
 
 
-def test_a_user_selected_model_does_not_fit_in_the_free_ram(tmp_path):
-    out = plan_on(tmp_path, 65536, 8192, "--llm-model", "qwen2.5:14b")
-    assert re.search(r"rag/llm\s+ollama qwen2\.5:14b.*user-selected", out)
-    assert "only 8.0 GiB is free of the 16.3 GiB the plan needs" in out
+def test_a_name_that_is_in_no_registry(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,typo")
+    text = out.stdout + out.stderr
+    assert out.returncode != 0
+    registry = tomllib.loads((ROOT / "registry.toml").read_text())
+    assert "typo" in text
+    assert all(m["name"] in text for m in registry["module"])
 
 
-def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):
-    out = plan_on(
-        tmp_path,
-        4096,
-        1024,
-        "--llm-url",
-        "http://example.invalid:11434",
-        "--llm-model",
-        "foo",
+def test_the_plan_still_checks_the_pipeline(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag,think_stop")
+    assert out.returncode != 0
+    assert "think_stop needs huri.audio.out" in out.stdout + out.stderr
+
+
+def test_a_hub_module_fed_by_the_client_is_accepted(tmp_path):
+    assert served(plan_modules(tmp_path, "--modules", "rag,think")) == "rag,think"
+
+
+def test_tts_cosyvoice_is_asked_for_through_tts(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag,tts_cosyvoice")
+    assert out.returncode != 0
+    assert "use tts with --tts-engine cosyvoice" in out.stdout + out.stderr
+
+
+def test_a_module_enabled_with_huri_hub_stays_in_the_plan(tmp_path):
+    out = plan_modules(tmp_path, enabled="# by huri hub\n\nthink\n")
+    planned = served(out).split(",")
+    assert planned[:5] == ["vad", "stt", "tag", "qag", "rag"]
+    assert planned[-1] == "think"
+
+
+@pytest.mark.parametrize(
+    "modules, enabled",
+    [("rag", "think\n"), ("rag,think", "think\n")],
+)
+def test_explicit_modules_unions_with_the_enabled_modules(tmp_path, modules, enabled):
+    out = plan_modules(tmp_path, "--modules", modules, enabled=enabled)
+    assert served(out) == "rag,think"
+
+
+def test_an_enabled_module_nothing_feeds_is_refused(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag", enabled="think_stop\n")
+    text = out.stdout + out.stderr
+    assert out.returncode != 0
+    assert "think_stop needs huri.audio.out" in text
+    assert ".huri-local/modules.enabled" in text
+
+
+def test_an_enabled_module_that_is_in_no_registry_is_kept(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag", enabled="servo\n")
+    assert served(out) == "rag,servo"
+    text = out.stdout + out.stderr
+    assert "servo not in registry.toml" in text and "not checked" in text
+
+
+def test_a_malformed_line_in_modules_enabled_is_refused(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag", enabled="think\nthink, lips\n")
+    text = out.stdout + out.stderr
+    assert out.returncode != 0
+    assert "modules.enabled line 2" in text and "think, lips" in text
+
+
+def test_without_modules_enabled_the_plan_is_unchanged(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,tag,qag,rag,think")
+    assert served(out) == "vad,stt,tag,qag,rag,think"
+
+
+def test_an_unlisted_enabled_module_is_not_given_to_module_requirements(tmp_path):
+    # module_requirements.py raises on names without a packages/ dir; the call
+    # sits deep in the install, so check the list it is handed.
+    head = INSTALLER.read_text().rsplit('main "$@"', 1)[0]
+    script = installer_copy(tmp_path) / "scripts" / "install_local.sh"
+    script.write_text(
+        head + "P_MODULES=rag,servo P_UNLISTED=servo\nserved_modules_listed\n"
     )
-    assert "is free of" in out
-    note = next(line for line in out.splitlines() if "close other applications" in line)
-    assert "--llm-model" not in note
+    out = subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    assert out.stdout.strip() == "rag", out.stdout + out.stderr
+
+
+def test_the_hub_knows_the_modules_the_installer_plans():
+    # huri hub leaves these to ./install.sh (huri_hub.cli.PLANNED).
+    needs = re.search(
+        r"declare -A MODULE_NEEDS=\((.*?)\n\)", INSTALLER.read_text(), re.S
+    )
+    cli = (ROOT / "packages" / "huri-hub" / "huri_hub" / "cli.py").read_text()
+    planned = re.search(r"^PLANNED = \{(.*)\}$", cli, re.M).group(1)
+    assert set(re.findall(r"\[(\w+)\]=", needs.group(1))) == set(
+        re.findall(r'"(\w+)"', planned)
+    )
 
 
 FAKE_QUERY = """#!/bin/sh
@@ -620,3 +706,86 @@ def test_no_sudo_names_only_the_missing_packages(tmp_path):
     assert out.returncode == 1
     assert "DIE no sudo and not root" in out.stdout
     assert "--skip-system: git zstd" in out.stdout
+
+
+def plan_on(tmp_path, total_mb, free_mb, *flags):
+    """The --plan-only output on a faked CPU-only machine with that much RAM."""
+    bin_dir, _ = fake_git(tmp_path)
+    repo = installer_copy(tmp_path)
+    script = repo / "scripts" / "install_local.sh"
+    head, tail = script.read_text().rsplit('main "$@"', 1)
+    assert not tail.strip()
+    fakes = (
+        f"detect_host() {{ CPU_CORES=8; RAM_TOTAL_MB={total_mb}; "
+        f"RAM_FREE_MB={free_mb}; DISK_FREE_MB=500000; }}\n"
+        f'detect_python() {{ PY_BIN="{sys.executable}"; PY_VERSION=3.12.0; }}\n'
+        'detect_tools() { HAS_DOCKER=""; HAS_OLLAMA=0; }\n'
+    )
+    script.write_text(head + fakes + 'main "$@"\n')
+    out = subprocess.run(
+        [str(repo / "install.sh"), "--plan-only", "--profile", "cpu", *flags],
+        cwd=repo,
+        env=env_with(bin_dir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    return out.stdout
+
+
+def test_the_machine_has_the_ram_but_it_is_in_use(tmp_path):
+    out = plan_on(tmp_path, 15360, 3584)
+    assert "ollama mistral:7b" in out
+    assert "only 3.5 GiB is free of the 11.9 GiB the plan needs" in out
+    assert "close other applications" in out and "--llm-model" in out
+
+
+def test_enough_ram_is_free(tmp_path):
+    out = plan_on(tmp_path, 15360, 14336)
+    assert "ollama mistral:7b" in out
+    assert re.search(r"ram\s+11\.9 GiB needed / 14\.0 GiB available", out)
+    assert "is free of" not in out
+
+
+def test_a_user_selected_model_does_not_fit_in_the_free_ram(tmp_path):
+    out = plan_on(tmp_path, 65536, 8192, "--llm-model", "qwen2.5:14b")
+    assert re.search(r"rag/llm\s+ollama qwen2\.5:14b.*user-selected", out)
+    assert "only 8.0 GiB is free of the 16.3 GiB the plan needs" in out
+
+
+def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):
+    out = plan_on(
+        tmp_path,
+        4096,
+        1024,
+        "--llm-url",
+        "http://example.invalid:11434",
+        "--llm-model",
+        "foo",
+    )
+    assert "is free of" in out
+    note = next(line for line in out.splitlines() if "close other applications" in line)
+    assert "--llm-model" not in note
+
+
+FAKE_QUERY = """#!/bin/sh
+echo "$(basename "$0") $*" >>"{log}"
+for last; do :; done
+case " $MISSING " in *" $last "*) exit 1 ;; esac
+[ "$(basename "$0")" = dpkg-query ] && printf installed
+exit 0
+"""
+
+DNF_PACKAGES = (
+    re.search(r"dnf\)\s+SYS_PKGS=\(([^)]+)\)", INSTALLER.read_text()).group(1).split()
+)
+INSTALL_LINE = {
+    "dnf": "sudo dnf install -y git zstd",
+    "apt": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git zstd",
+    "pacman": "sudo pacman -Sy --needed --noconfirm git zstd",
+    "zypper": "sudo zypper install -y git zstd",
+}
+QUERY_TOOL = {"dnf": "rpm", "apt": "dpkg-query", "pacman": "pacman", "zypper": "rpm"}
+needs_sudo = pytest.mark.skipif(os.geteuid() == 0, reason="root does not use sudo")
