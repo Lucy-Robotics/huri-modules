@@ -817,10 +817,14 @@ def test_no_sudo_names_only_the_missing_packages(tmp_path):
     assert "--skip-system: git zstd" in out.stdout
 
 
-def plan_on(tmp_path, total_mb, free_mb, *flags):
-    """The --plan-only output on a faked CPU-only machine with that much RAM."""
+def plan_on(tmp_path, total_mb, free_mb, *flags, plan_env=None):
+    """The --plan-only output on a faked CPU-only machine with that much RAM;
+    plan_env seeds .huri-local/plan.env as an earlier run left it."""
     bin_dir, _ = fake_git(tmp_path)
     repo = installer_copy(tmp_path)
+    if plan_env is not None:
+        (repo / ".huri-local").mkdir()
+        (repo / ".huri-local" / "plan.env").write_text(plan_env)
     script = repo / "scripts" / "install_local.sh"
     head, tail = script.read_text().rsplit('main "$@"', 1)
     assert not tail.strip()
@@ -844,11 +848,36 @@ def plan_on(tmp_path, total_mb, free_mb, *flags):
     return out.stdout
 
 
-def test_the_machine_has_the_ram_but_it_is_in_use(tmp_path):
-    out = plan_on(tmp_path, 15360, 3584)
+def test_a_busy_machine_gets_the_largest_tier_that_fits_the_free_ram(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264)
+    assert re.search(
+        r"rag/llm\s+ollama llama3\.2:3b.*left of 11\.0 GiB available RAM", out
+    )
+    assert "spare RAM" not in out
+
+
+def test_a_very_busy_machine_keeps_the_smallest_tier_and_warns(tmp_path):
+    out = plan_on(tmp_path, 16384, 6144)
+    assert re.search(
+        r"rag/llm\s+ollama qwen2\.5:1\.5b.*6\.0 GiB available RAM is short", out
+    )
+    assert "is free of" in out
+
+
+def test_the_user_picks_the_model_on_a_busy_machine(tmp_path):
+    out = plan_on(tmp_path, 15360, 3584, "--llm-model", "mistral:7b")
     assert "ollama mistral:7b" in out
     assert "only 3.5 GiB is free of the 11.9 GiB the plan needs" in out
     assert "close other applications" in out and "--llm-model" in out
+
+
+def test_an_unreadable_free_ram_falls_back_to_the_total(tmp_path):
+    out = plan_on(tmp_path, 15360, 0)
+    assert "ollama mistral:7b" in out
+    assert "left of 15.0 GiB total RAM" in out
+    assert "available RAM" not in out
+    assert re.search(r"ram\s+11\.9 GiB needed / 15\.0 GiB total", out)
+    assert "is free of" not in out
 
 
 def test_enough_ram_is_free(tmp_path):
@@ -862,6 +891,44 @@ def test_a_user_selected_model_does_not_fit_in_the_free_ram(tmp_path):
     out = plan_on(tmp_path, 65536, 8192, "--llm-model", "qwen2.5:14b")
     assert re.search(r"rag/llm\s+ollama qwen2\.5:14b.*user-selected", out)
     assert "only 8.0 GiB is free of the 16.3 GiB the plan needs" in out
+    assert "left of 8.0 GiB available RAM" in out
+
+
+def test_a_re_run_keeps_the_recorded_model_on_a_busy_machine(tmp_path):
+    out = plan_on(tmp_path, 16384, 3584, plan_env="HURI_LLM_MODEL=mistral:7b\n")
+    assert re.search(r"rag/llm\s+ollama mistral:7b.*kept from the last plan", out)
+    assert "only 3.5 GiB is free of" in out
+
+
+def test_a_re_run_keeps_the_recorded_model_when_a_smaller_tier_fits_free_ram(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264, plan_env="HURI_LLM_MODEL=mistral:7b\n")
+    assert re.search(r"rag/llm\s+ollama mistral:7b.*kept from the last plan", out)
+    assert "llama3.2:3b" not in out
+
+
+def test_a_recorded_model_too_big_for_the_total_ram_is_re_picked(tmp_path):
+    out = plan_on(tmp_path, 16384, 3584, plan_env="HURI_LLM_MODEL=qwen2.5:14b\n")
+    assert re.search(r"rag/llm\s+ollama qwen2\.5:1\.5b.*smallest tier", out)
+    assert "qwen2.5:14b" not in out
+
+
+def test_llm_model_overrides_the_recorded_model(tmp_path):
+    out = plan_on(
+        tmp_path,
+        16384,
+        3584,
+        "--llm-model",
+        "llama3.2:3b",
+        plan_env="HURI_LLM_MODEL=mistral:7b\n",
+    )
+    assert re.search(r"rag/llm\s+ollama llama3\.2:3b.*user-selected", out)
+    assert "mistral:7b" not in out
+
+
+def test_an_unknown_recorded_model_is_not_kept(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264, plan_env="HURI_LLM_MODEL=foo\n")
+    assert re.search(r"rag/llm\s+ollama llama3\.2:3b", out)
+    assert "foo" not in out
 
 
 def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):
@@ -877,24 +944,3 @@ def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):
     assert "is free of" in out
     note = next(line for line in out.splitlines() if "close other applications" in line)
     assert "--llm-model" not in note
-
-
-FAKE_QUERY = """#!/bin/sh
-echo "$(basename "$0") $*" >>"{log}"
-for last; do :; done
-case " $MISSING " in *" $last "*) exit 1 ;; esac
-[ "$(basename "$0")" = dpkg-query ] && printf installed
-exit 0
-"""
-
-DNF_PACKAGES = (
-    re.search(r"dnf\)\s+SYS_PKGS=\(([^)]+)\)", INSTALLER.read_text()).group(1).split()
-)
-INSTALL_LINE = {
-    "dnf": "sudo dnf install -y git zstd",
-    "apt": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git zstd",
-    "pacman": "sudo pacman -Sy --needed --noconfirm git zstd",
-    "zypper": "sudo zypper install -y git zstd",
-}
-QUERY_TOOL = {"dnf": "rpm", "apt": "dpkg-query", "pacman": "pacman", "zypper": "rpm"}
-needs_sudo = pytest.mark.skipif(os.geteuid() == 0, reason="root does not use sudo")

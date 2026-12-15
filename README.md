@@ -69,7 +69,7 @@ package manager it recognises (`apt`, `pacman`, `dnf`, `zypper`) and `sudo`.
 | -------- | -------------------------------------------------------------------------------------------------- |
 | Python   | **3.10 – 3.12** (3.12 recommended; 3.13+ is not supported yet — `numpy 1.26` has no wheels for it) |
 | Disk     | ~8 GiB for the default voice pipeline, ~20 GiB with CosyVoice TTS                                  |
-| RAM      | ~16 GiB for the default plan; the installer refuses a plan that will not fit                       |
+| RAM      | ~12.5 GiB free for the default model (less picks a smaller one); refuses a plan that cannot fit    |
 | Network  | github.com (huri-core), huggingface.co (models) and the Ollama/PyPI mirrors                        |
 | Optional | An input device if you want speech in, a GPU for faster STT                                        |
 
@@ -108,7 +108,7 @@ works on it. Nothing here is aspirational — these are measured outcomes:
 | **STT** (faster-whisper)                                   | ✅ `int8`, realtime for `base`   | ✅ `float16` | ⚠️ runs on CPU: the ROCm build garbles transcripts |
 | **TTS — piper** (default without an NVIDIA GPU)            | ✅ **~30x faster than realtime** | ✅           | ✅ (runs on CPU; it does not need a GPU)  |
 | **TTS — cosyvoice** (default on NVIDIA with ≥4.4 GiB free) | ⚠️ ~7x _slower_ than realtime    | ✅ `fp16`    | ❌ vocoder faults in a MIOpen convolution |
-| **RAG / LLM** (Ollama)                                     | ✅ tier picked from total RAM    | ✅           | ✅                                        |
+| **RAG / LLM** (Ollama)                                     | ✅ tier picked from free RAM     | ✅           | ✅                                        |
 | **EMO** (prosody)                                          | ✅ always CPU                    | ✅           | ✅                                        |
 | **MOV / gesture** (EMAGE)                                  | ❌ slower than realtime          | ✅           | ❌ not in the ROCm build                  |
 | **THINK** (generated motion, Piper voice) ¹                | ✅ no GPU needed                 | ✅           | ✅                                        |
@@ -158,6 +158,11 @@ hand: a name not in `registry.toml`, `tts_phonemes` next to `tts` (it replaces
 it), `think_say` without the Piper `tts` whose voice it borrows, and a module
 fed only by one of those (`think_stop` or `lips` on `think_say`'s voice). A module
 enabled after the install reaches that client config at the next `./install.sh`.
+
+On a CPU, the LLM tier is the largest that fits the RAM free when the plan is
+made. A re-run keeps the last plan's tier while it fits the total RAM, so a
+running HuRI does not shrink it; `--llm-model` picks another. A model outside
+the tiers, set by an earlier `--llm-model`, needs `--llm-model` again.
 
 `./install.sh --help` lists every flag.
 
