@@ -12,9 +12,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "scripts" / "install_local.sh"
@@ -239,6 +241,8 @@ def installer_copy(tmp_path, versions=None):
         shutil.copy(ROOT / "versions.env", repo)
     else:
         (repo / "versions.env").write_text(versions)
+    shutil.copy(ROOT / "registry.toml", repo)  # plan() reads both with --modules
+    (repo / "packages").symlink_to(ROOT / "packages")
     return repo
 
 
@@ -460,6 +464,359 @@ def test_every_package_manager_installs_zstd_for_ollama():
     assert all("zstd" in packages.split() for packages in lists)
 
 
+def plan_modules(tmp_path, *flags, enabled=None):
+    """--plan-only on a faked CPU-only machine; the process, whatever its exit.
+    enabled: the text of .huri-local/modules.enabled, absent when None."""
+    bin_dir, _ = fake_git(tmp_path)
+    repo = installer_copy(tmp_path)
+    script = repo / "scripts" / "install_local.sh"
+    head, tail = script.read_text().rsplit('main "$@"', 1)
+    assert not tail.strip()
+    fakes = (
+        "detect_host() { CPU_CORES=8; RAM_TOTAL_MB=32768; "
+        "RAM_FREE_MB=30000; DISK_FREE_MB=500000; }\n"
+        f'detect_python() {{ PY_BIN="{sys.executable}"; PY_VERSION=3.12.0; }}\n'
+        'detect_tools() { HAS_DOCKER=""; HAS_OLLAMA=0; }\n'
+    )
+    script.write_text(head + fakes + 'main "$@"\n')
+    if enabled is not None:
+        (repo / ".huri-local").mkdir()
+        (repo / ".huri-local" / "modules.enabled").write_text(enabled)
+    out = subprocess.run(
+        [str(repo / "install.sh"), "--plan-only", "--profile", "cpu", *flags],
+        cwd=repo,
+        env=env_with(bin_dir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    out.repo = repo
+    return out
+
+
+def served(out):
+    assert out.returncode == 0, out.stdout + out.stderr
+    plan = (out.repo / ".huri-local" / "plan.env").read_text()
+    return re.search(r"^HURI_MODULES=(.*)$", plan, re.M).group(1)
+
+
+def test_a_hub_module_in_modules(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,tag,qag,rag,think")
+    assert served(out) == "vad,stt,tag,qag,rag,think"
+
+
+def test_a_registry_module_that_is_not_installed(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,tag,qag,rag,tts,lips")
+    assert served(out) == "vad,stt,tag,qag,rag,tts,lips"
+
+
+def test_a_name_that_is_in_no_registry(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,typo")
+    text = out.stdout + out.stderr
+    assert out.returncode != 0
+    registry = tomllib.loads((ROOT / "registry.toml").read_text())
+    assert "typo" in text
+    assert all(m["name"] in text for m in registry["module"])
+
+
+def test_the_plan_still_checks_the_pipeline(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag,think_stop")
+    assert out.returncode != 0
+    assert "think_stop needs huri.audio.out" in out.stdout + out.stderr
+
+
+def test_a_hub_module_fed_by_the_client_is_accepted(tmp_path):
+    assert served(plan_modules(tmp_path, "--modules", "rag,think")) == "rag,think"
+
+
+def test_tts_cosyvoice_is_asked_for_through_tts(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag,tts_cosyvoice")
+    assert out.returncode != 0
+    assert "use tts with --tts-engine cosyvoice" in out.stdout + out.stderr
+
+
+def test_a_module_enabled_with_huri_hub_stays_in_the_plan(tmp_path):
+    out = plan_modules(tmp_path, enabled="# by huri hub\n\nthink\n")
+    planned = served(out).split(",")
+    assert planned[:5] == ["vad", "stt", "tag", "qag", "rag"]
+    assert planned[-1] == "think"
+
+
+@pytest.mark.parametrize(
+    "modules, enabled",
+    [("rag", "think\n"), ("rag,think", "think\n")],
+)
+def test_explicit_modules_unions_with_the_enabled_modules(tmp_path, modules, enabled):
+    out = plan_modules(tmp_path, "--modules", modules, enabled=enabled)
+    assert served(out) == "rag,think"
+
+
+def test_an_enabled_module_nothing_feeds_is_refused(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag", enabled="think_stop\n")
+    text = out.stdout + out.stderr
+    assert out.returncode != 0
+    assert "think_stop needs huri.audio.out" in text
+    assert ".huri-local/modules.enabled" in text
+
+
+def test_an_enabled_module_that_is_in_no_registry_is_kept(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag", enabled="servo\n")
+    assert served(out) == "rag,servo"
+    text = out.stdout + out.stderr
+    assert "servo not in registry.toml" in text and "not checked" in text
+
+
+def test_a_malformed_line_in_modules_enabled_is_refused(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "rag", enabled="think\nthink, lips\n")
+    text = out.stdout + out.stderr
+    assert out.returncode != 0
+    assert "modules.enabled line 2" in text and "think, lips" in text
+
+
+def test_without_modules_enabled_the_plan_is_unchanged(tmp_path):
+    out = plan_modules(tmp_path, "--modules", "vad,stt,tag,qag,rag,think")
+    assert served(out) == "vad,stt,tag,qag,rag,think"
+
+
+def test_an_unlisted_enabled_module_is_not_given_to_module_requirements(tmp_path):
+    # module_requirements.py raises on names without a packages/ dir; the call
+    # sits deep in the install, so check the list it is handed.
+    head = INSTALLER.read_text().rsplit('main "$@"', 1)[0]
+    script = installer_copy(tmp_path) / "scripts" / "install_local.sh"
+    script.write_text(
+        head + "P_MODULES=rag,servo P_UNLISTED=servo\nserved_modules_listed\n"
+    )
+    out = subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    assert out.stdout.strip() == "rag", out.stdout + out.stderr
+
+
+def client_config_for(tmp_path, modules, unlisted="", engine="piper"):
+    """The client YAML client_config writes for a plan of `modules`, as text."""
+    head = INSTALLER.read_text().rsplit('main "$@"', 1)[0]
+    script = installer_copy(tmp_path) / "scripts" / "install_local.sh"
+    script.write_text(
+        head
+        + f'P_MODULES="{modules}" P_UNLISTED="{unlisted}" TTS_ENGINE="{engine}"\n'
+        + "client_config\n"
+    )
+    out = subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    return out.stdout
+
+
+def test_the_curated_client_config_is_unchanged(tmp_path):
+    raw = yaml.safe_load(client_config_for(tmp_path, "vad,stt,tag,qag,rag,tts"))
+    assert list(raw["modules"]) == ["vad", "stt", "tag", "qag", "rag", "tts"]
+    assert raw["send"] == ["huri.audio.in", "huri.question"]
+    assert raw["subscribe"] == ["huri.question", "huri.token", "huri.audio.out"]
+
+
+def test_a_hub_module_of_the_plan_is_in_the_client_config(tmp_path):
+    think = "think,think_say,think_token,think_stop"
+    raw = yaml.safe_load(
+        client_config_for(tmp_path, f"vad,stt,tag,qag,rag,tts,{think}")
+    )
+    assert list(raw["modules"])[6:] == think.split(",")
+    assert all(raw["modules"][m] == {"name": m} for m in think.split(","))
+    assert raw["send"] == ["huri.audio.in", "huri.question"]
+    # think's huri.motion is shown, think_say's huri.audio.out already is.
+    assert raw["subscribe"] == [
+        "huri.question",
+        "huri.token",
+        "huri.audio.out",
+        "huri.motion",
+    ]
+
+
+def test_a_hub_module_output_huri_cli_cannot_show_is_not_subscribed(tmp_path):
+    # huri-cli refuses a subscribe topic it has no receiver for.
+    raw = yaml.safe_load(client_config_for(tmp_path, "rag,tts,lips"))
+    assert list(raw["modules"]) == ["rag", "tts", "lips"]
+    assert raw["subscribe"] == ["huri.token", "huri.audio.out"]
+
+
+def test_a_module_in_no_registry_is_left_out_of_the_client_config(tmp_path):
+    text = client_config_for(tmp_path, "rag,servo", unlisted="servo")
+    raw = yaml.safe_load(text)
+    assert list(raw["modules"]) == ["rag"]
+    assert raw["subscribe"] == ["huri.token"]
+    assert "# servo: not in registry.toml, add it by hand" in text
+
+
+def test_tts_phonemes_next_to_tts_is_left_for_the_operator(tmp_path):
+    # Wired instead of tts: both would speak every answer.
+    text = client_config_for(tmp_path, "vad,stt,tag,qag,rag,tts,tts_phonemes")
+    assert list(yaml.safe_load(text)["modules"])[-1] == "tts"
+    assert "# tts_phonemes: replaces tts, swap it for tts by hand" in text
+
+
+def test_tts_phonemes_without_tts_is_the_voice(tmp_path):
+    raw = yaml.safe_load(client_config_for(tmp_path, "rag,tts_phonemes,lips"))
+    assert list(raw["modules"]) == ["rag", "tts_phonemes", "lips"]
+    assert raw["subscribe"] == ["huri.token", "huri.audio.out"]
+    assert "audio_out" in raw["cli"]
+
+
+@pytest.mark.parametrize(
+    "modules, engine",
+    [("rag,think_say,think_token", "piper"), ("rag,tts,think_say", "cosyvoice")],
+    ids=["no-tts", "cosyvoice"],
+)
+def test_think_say_without_a_piper_voice_is_left_out(tmp_path, modules, engine):
+    # ThinkSay raises at session start without one: the server would refuse
+    # every session. The installer sets HURI_PIPER_VOICE for a Piper tts only.
+    text = client_config_for(tmp_path, modules, engine=engine)
+    assert "think_say" not in yaml.safe_load(text)["modules"]
+    assert "# think_say: needs a Piper voice" in text
+
+
+@pytest.mark.parametrize(
+    "modules, kept, out",
+    [
+        (
+            "rag,think,think_say,think_token,think_stop",
+            ["think", "think_token"],
+            "think_stop",
+        ),
+        ("rag,think_say,lips", [], "lips"),
+    ],
+    ids=["think_stop", "lips"],
+)
+def test_a_module_fed_only_by_one_left_out_is_left_out(tmp_path, modules, kept, out):
+    # check_session refuses a session where nothing produces a module's input.
+    text = client_config_for(tmp_path, modules)
+    raw = yaml.safe_load(text)
+    assert list(raw["modules"]) == ["rag", *kept]
+    assert (
+        f"# {out}: its input huri.audio.out only comes from a module left out" in text
+    )
+
+
+def test_the_hub_knows_the_modules_the_installer_plans():
+    # huri hub leaves these to ./install.sh (huri_hub.cli.PLANNED).
+    needs = re.search(
+        r"declare -A MODULE_NEEDS=\((.*?)\n\)", INSTALLER.read_text(), re.S
+    )
+    cli = (ROOT / "packages" / "huri-hub" / "huri_hub" / "cli.py").read_text()
+    planned = re.search(r"^PLANNED = \{(.*)\}$", cli, re.M).group(1)
+    assert set(re.findall(r"\[(\w+)\]=", needs.group(1))) == set(
+        re.findall(r'"(\w+)"', planned)
+    )
+
+
+FAKE_QUERY = """#!/bin/sh
+echo "$(basename "$0") $*" >>"{log}"
+for last; do :; done
+case " $MISSING " in *" $last "*) exit 1 ;; esac
+[ "$(basename "$0")" = dpkg-query ] && printf installed
+exit 0
+"""
+
+DNF_PACKAGES = (
+    re.search(r"dnf\)\s+SYS_PKGS=\(([^)]+)\)", INSTALLER.read_text()).group(1).split()
+)
+INSTALL_LINE = {
+    "dnf": "sudo dnf install -y git zstd",
+    "apt": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git zstd",
+    "pacman": "sudo pacman -Sy --needed --noconfirm git zstd",
+    "zypper": "sudo zypper install -y git zstd",
+}
+QUERY_TOOL = {"dnf": "rpm", "apt": "dpkg-query", "pacman": "pacman", "zypper": "rpm"}
+needs_sudo = pytest.mark.skipif(os.geteuid() == 0, reason="root does not use sudo")
+
+
+def system_stage(tmp_path, mgr, missing, no_tools=()):
+    """The installer's system stage for `mgr`, with fake query tools that report
+    `missing` packages as absent and a fake sudo/package manager that only log.
+    Returns the process and the logged calls."""
+    log = tmp_path / "calls.log"
+    log.touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("rpm", "dpkg-query", "pacman"):
+        (bin_dir / tool).write_text(FAKE_QUERY.format(log=log))
+    for tool in ("sudo", "apt-get", "dnf", "zypper"):
+        (bin_dir / tool).write_text(STUB.format(log=log))
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    script = tmp_path / "system.sh"
+    script.write_text(
+        "set -Eeuo pipefail\n"
+        f'PKG_MGR={mgr}; GPU_VENDOR=none; PY_VERSION=""; PY_BIN=""\n'
+        "SKIP_SYSTEM=0; DRY_RUN=0\n"
+        "stage_enabled() { :; }\n"
+        'run() { "$@"; }\n'
+        "info() { :; }; note() { :; }; warn() { :; }; step() { :; }\n"
+        'ok() { echo "OK $*"; }\n'
+        'die() { echo "DIE $*"; exit 1; }\n'
+        + section(
+            INSTALLER.read_text(), "SYS_PKGS=()", "# 4. Stage: Python environment"
+        )
+        # After the section: real rpm/dpkg-query/sudo exist here, PATH cannot hide them.
+        + 'have() { case " ${NO_TOOLS:-} " in *" $1 "*) return 1;; esac;'
+        ' command -v "$1" >/dev/null 2>&1; }\n'
+        "install_system_packages\n"
+    )
+    env = env_with(bin_dir, MISSING=" ".join(missing), NO_TOOLS=" ".join(no_tools))
+    out = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
+    return out, log.read_text().splitlines()
+
+
+def changes(calls, mgr):
+    return [c for c in calls if not c.startswith(QUERY_TOOL[mgr] + " ")]
+
+
+@pytest.mark.parametrize("mgr", ["dnf", "apt", "pacman", "zypper"])
+def test_every_system_package_is_installed(tmp_path, mgr):
+    out, calls = system_stage(tmp_path, mgr, missing=[])
+    assert out.returncode == 0, out.stderr
+    assert changes(calls, mgr) == []
+    assert "OK system packages already installed" in out.stdout
+
+
+@needs_sudo
+@pytest.mark.parametrize("mgr", ["dnf", "apt", "pacman", "zypper"])
+def test_some_packages_are_missing(tmp_path, mgr):
+    out, calls = system_stage(tmp_path, mgr, missing=["git", "zstd"])
+    assert out.returncode == 0, out.stderr
+    assert [c for c in calls if " install" in c or "-Sy" in c] == [INSTALL_LINE[mgr]]
+
+
+@needs_sudo
+def test_the_package_manager_cannot_tell(tmp_path):
+    out, calls = system_stage(tmp_path, "dnf", missing=[], no_tools=["rpm"])
+    assert out.returncode == 0, out.stderr
+    assert f"sudo dnf install -y {' '.join(DNF_PACKAGES)}" in calls
+
+
+@needs_sudo
+def test_no_sudo_nothing_missing(tmp_path):
+    out, calls = system_stage(tmp_path, "dnf", missing=[], no_tools=["sudo"])
+    assert out.returncode == 0, out.stdout
+    assert "OK system packages already installed" in out.stdout
+
+
+@needs_sudo
+def test_no_sudo_names_only_the_missing_packages(tmp_path):
+    out, _ = system_stage(tmp_path, "dnf", missing=["git", "zstd"], no_tools=["sudo"])
+    assert out.returncode == 1
+    assert "DIE no sudo and not root" in out.stdout
+    assert "--skip-system: git zstd" in out.stdout
+
+
 def plan_on(tmp_path, total_mb, free_mb, *flags, plan_env=None):
     """The --plan-only output on a faked CPU-only machine with that much RAM;
     plan_env seeds .huri-local/plan.env as an earlier run left it."""
@@ -608,82 +965,3 @@ INSTALL_LINE = {
 }
 QUERY_TOOL = {"dnf": "rpm", "apt": "dpkg-query", "pacman": "pacman", "zypper": "rpm"}
 needs_sudo = pytest.mark.skipif(os.geteuid() == 0, reason="root does not use sudo")
-
-
-def system_stage(tmp_path, mgr, missing, no_tools=()):
-    """The installer's system stage for `mgr`, with fake query tools that report
-    `missing` packages as absent and a fake sudo/package manager that only log.
-    Returns the process and the logged calls."""
-    log = tmp_path / "calls.log"
-    log.touch()
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for tool in ("rpm", "dpkg-query", "pacman"):
-        (bin_dir / tool).write_text(FAKE_QUERY.format(log=log))
-    for tool in ("sudo", "apt-get", "dnf", "zypper"):
-        (bin_dir / tool).write_text(STUB.format(log=log))
-    for tool in bin_dir.iterdir():
-        tool.chmod(0o755)
-    script = tmp_path / "system.sh"
-    script.write_text(
-        "set -Eeuo pipefail\n"
-        f'PKG_MGR={mgr}; GPU_VENDOR=none; PY_VERSION=""; PY_BIN=""\n'
-        "SKIP_SYSTEM=0; DRY_RUN=0\n"
-        "stage_enabled() { :; }\n"
-        'run() { "$@"; }\n'
-        "info() { :; }; note() { :; }; warn() { :; }; step() { :; }\n"
-        'ok() { echo "OK $*"; }\n'
-        'die() { echo "DIE $*"; exit 1; }\n'
-        + section(
-            INSTALLER.read_text(), "SYS_PKGS=()", "# 4. Stage: Python environment"
-        )
-        # After the section: real rpm/dpkg-query/sudo exist here, PATH cannot hide them.
-        + 'have() { case " ${NO_TOOLS:-} " in *" $1 "*) return 1;; esac;'
-        ' command -v "$1" >/dev/null 2>&1; }\n'
-        "install_system_packages\n"
-    )
-    env = env_with(bin_dir, MISSING=" ".join(missing), NO_TOOLS=" ".join(no_tools))
-    out = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
-    return out, log.read_text().splitlines()
-
-
-def changes(calls, mgr):
-    return [c for c in calls if not c.startswith(QUERY_TOOL[mgr] + " ")]
-
-
-@pytest.mark.parametrize("mgr", ["dnf", "apt", "pacman", "zypper"])
-def test_every_system_package_is_installed(tmp_path, mgr):
-    out, calls = system_stage(tmp_path, mgr, missing=[])
-    assert out.returncode == 0, out.stderr
-    assert changes(calls, mgr) == []
-    assert "OK system packages already installed" in out.stdout
-
-
-@needs_sudo
-@pytest.mark.parametrize("mgr", ["dnf", "apt", "pacman", "zypper"])
-def test_some_packages_are_missing(tmp_path, mgr):
-    out, calls = system_stage(tmp_path, mgr, missing=["git", "zstd"])
-    assert out.returncode == 0, out.stderr
-    assert [c for c in calls if " install" in c or "-Sy" in c] == [INSTALL_LINE[mgr]]
-
-
-@needs_sudo
-def test_the_package_manager_cannot_tell(tmp_path):
-    out, calls = system_stage(tmp_path, "dnf", missing=[], no_tools=["rpm"])
-    assert out.returncode == 0, out.stderr
-    assert f"sudo dnf install -y {' '.join(DNF_PACKAGES)}" in calls
-
-
-@needs_sudo
-def test_no_sudo_nothing_missing(tmp_path):
-    out, calls = system_stage(tmp_path, "dnf", missing=[], no_tools=["sudo"])
-    assert out.returncode == 0, out.stdout
-    assert "OK system packages already installed" in out.stdout
-
-
-@needs_sudo
-def test_no_sudo_names_only_the_missing_packages(tmp_path):
-    out, _ = system_stage(tmp_path, "dnf", missing=["git", "zstd"], no_tools=["sudo"])
-    assert out.returncode == 1
-    assert "DIE no sudo and not root" in out.stdout
-    assert "--skip-system: git zstd" in out.stdout
