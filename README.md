@@ -605,7 +605,7 @@ just checked out.
 servo = "servo.module:Servo"          # usable as `name: servo`
 
 [project.entry-points."huri.events"]
-"acme.servo_angles" = "servo.events:ServoAngles"
+"acme.servo_angles" = "servo_events:ServoAngles"
 ```
 
 Event topics are namespaced, `<namespace>.<name>`. The curated topics are
