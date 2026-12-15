@@ -14,11 +14,22 @@ ifdef HURI_CORE_PATH
 export MYPYPATH := $(HURI_CORE_PATH)
 endif
 
-CRITICAL_PATH = packages/huri-events/*,packages/huri-module-vad/*,packages/huri-module-stt/*,\
-packages/huri-module-tag/*,packages/huri-module-tts/*,packages/huri-module-mov/*,\
-packages/huri-module-emo/huri_emo/module.py,packages/huri-module-emo/huri_emo/aggregator.py,\
-packages/huri-module-rag/huri_rag/rag.py,packages/huri-module-rag/huri_rag/question_aggregator.py,\
-packages/huri-module-rag/huri_rag/qdrant_utils.py,packages/huri-module-rag/huri_rag/memory_maintenance.py
+CRITICAL_FILES = packages/huri-events/* \
+	packages/huri-module-vad/* \
+	packages/huri-module-stt/* \
+	packages/huri-module-tag/* \
+	packages/huri-module-tts/* \
+	packages/huri-module-mov/* \
+	packages/huri-module-emo/huri_emo/module.py \
+	packages/huri-module-emo/huri_emo/aggregator.py \
+	packages/huri-module-rag/huri_rag/rag.py \
+	packages/huri-module-rag/huri_rag/question_aggregator.py \
+	packages/huri-module-rag/huri_rag/qdrant_utils.py \
+	packages/huri-module-rag/huri_rag/memory_maintenance.py
+comma := ,
+empty :=
+space := $(empty) $(empty)
+CRITICAL_PATH = $(subst $(space),$(comma),$(strip $(CRITICAL_FILES)))
 CRITICAL_FLOOR = 75
 
 # Run every check even if an earlier one fails, then fail at the end if any did.
