@@ -108,7 +108,7 @@ works on it. Nothing here is aspirational — these are measured outcomes:
 | **STT** (faster-whisper)                                   | ✅ `int8`, realtime for `base`   | ✅ `float16` | ⚠️ runs on CPU: the ROCm build garbles transcripts |
 | **TTS — piper** (default without an NVIDIA GPU)            | ✅ **~30x faster than realtime** | ✅           | ✅ (runs on CPU; it does not need a GPU)  |
 | **TTS — cosyvoice** (default on NVIDIA with ≥4.4 GiB free) | ⚠️ ~7x _slower_ than realtime    | ✅ `fp16`    | ❌ vocoder faults in a MIOpen convolution |
-| **RAG / LLM** (Ollama)                                     | ✅ tier picked from free RAM     | ✅           | ✅                                        |
+| **RAG / LLM** (Ollama)                                     | ✅ tier picked from total RAM    | ✅           | ✅                                        |
 | **EMO** (prosody)                                          | ✅ always CPU                    | ✅           | ✅                                        |
 | **MOV / gesture** (EMAGE)                                  | ❌ slower than realtime          | ✅           | ❌ not in the ROCm build                  |
 | **THINK** (generated motion, Piper voice) ¹                | ✅ no GPU needed                 | ✅           | ✅                                        |
@@ -373,9 +373,19 @@ must match the one the server queries with**, or the vectors will not line up:
 ```sh
 source .huri-local/env.sh
 python -m huri_rag.ingestion --help
-python -m huri_rag.ingestion \
-  --embedding-model "$HURI_EMBED_MODEL" --embedding-url "$HURI_EMBED_URL" ...
+python -m huri_rag.ingestion --user-id __shared__ \
+  --embedding-model "$HURI_EMBED_MODEL" \
+  ${HURI_EMBED_URL:+--embedding-url "$HURI_EMBED_URL" --chunking fixed} ...
 ```
+
+`env.sh` exports `HURI_EMBED_MODEL` and `HURI_EMBED_URL`, the values the server
+uses. `--embedding-url` (an OpenAI-compatible endpoint) only works with
+`--chunking fixed`; when `HURI_EMBED_URL` is empty the model runs locally as a
+SentenceTransformer and the `${...}` part expands to nothing.
+
+`--user-id __shared__` makes the documents available to every user. Without
+it they are stored under your own id (`~/.huri_user_id`), and other clients,
+such as a Playground visitor with their own id, never retrieve them.
 
 Until you do, `--only verify` and the `RAGHandle` startup log both warn that the
 `documents` collection is missing and that retrieval will return nothing.
