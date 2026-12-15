@@ -944,24 +944,3 @@ def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):
     assert "is free of" in out
     note = next(line for line in out.splitlines() if "close other applications" in line)
     assert "--llm-model" not in note
-
-
-FAKE_QUERY = """#!/bin/sh
-echo "$(basename "$0") $*" >>"{log}"
-for last; do :; done
-case " $MISSING " in *" $last "*) exit 1 ;; esac
-[ "$(basename "$0")" = dpkg-query ] && printf installed
-exit 0
-"""
-
-DNF_PACKAGES = (
-    re.search(r"dnf\)\s+SYS_PKGS=\(([^)]+)\)", INSTALLER.read_text()).group(1).split()
-)
-INSTALL_LINE = {
-    "dnf": "sudo dnf install -y git zstd",
-    "apt": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git zstd",
-    "pacman": "sudo pacman -Sy --needed --noconfirm git zstd",
-    "zypper": "sudo zypper install -y git zstd",
-}
-QUERY_TOOL = {"dnf": "rpm", "apt": "dpkg-query", "pacman": "pacman", "zypper": "rpm"}
-needs_sudo = pytest.mark.skipif(os.geteuid() == 0, reason="root does not use sudo")
