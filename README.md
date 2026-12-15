@@ -521,7 +521,7 @@ the modules picked are installed, so the server sees nothing else
 # a server with three modules (each module brings huri-core[server] and huri-events)
 pip install "huri-modules[vad,stt,tts]==0.3.0"
 # a client: the SDK, the curated topics and the reference CLI (no Ray)
-pip install "huri-core[client]>=0.5,<0.6" "huri-events>=0.3,<0.4" huri-cli
+pip install "huri-core[client]>=0.5,<0.6" "huri-events>=0.3,<0.5" huri-cli
 ```
 
 pip installs the default PyTorch build: for a GPU (CUDA, ROCm), for CosyVoice,
@@ -679,7 +679,7 @@ name = "servo"                     # its huri.modules entry point name
 summary = "Gesture to servo angle arrays"
 input = { topic = "huri.motion", event = "huri_events.motion:Motion" }
 output = { topic = "acme.servo_angles", event = "servo_events:ServoAngles" }  # omit for a terminal module
-events = ["huri-events>=0.3,<0.4", "servo-events>=0.1,<0.2"]                  # optional
+events = ["huri-events>=0.3,<0.5", "servo-events>=0.1,<0.2"]                  # optional
 requires = { gpu = false, actuation = false }                                      # optional
 huri_core = ">=0.5,<0.6"
 ```

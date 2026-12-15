@@ -12,6 +12,12 @@ if TYPE_CHECKING:
     from qdrant_client import QdrantClient
 
 
+def is_unreachable(error: BaseException) -> bool:
+    from qdrant_client.http.exceptions import ResponseHandlingException
+
+    return isinstance(error, ResponseHandlingException)
+
+
 def make_qdrant_client(qdrant_url: str, verify_ssl: bool = True) -> "QdrantClient":
     """Build a :class:`QdrantClient` from a URL.
 

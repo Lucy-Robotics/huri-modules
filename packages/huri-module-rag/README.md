@@ -4,8 +4,16 @@ Retrieval-augmented answers with long-term memory (Qdrant + an OpenAI-compatible
 
 | Module | Topics | What it does |
 |---|---|---|
-| `rag` | `huri.question` → `huri.token` | Answers questions from memory with an LLM, streaming tokens |
+| `rag` | `huri.question` → `huri.token`, `huri.status` | Answers questions from memory with an LLM, streaming tokens |
 | `qag` | `huri.partial_question` → `huri.question` | Joins a transcript and its emotion into a question |
+
+When Qdrant is unreachable, `rag` still answers, without long-term memory,
+and sends a `huri.status` warning (`memory_offline`) with that answer: one per
+answer while Qdrant stays down. When the LLM fails, or sends no first token
+within `llm_first_token_timeout` seconds (30 by default, including connection
+retries and model loading), `rag` ends the answer with an end token and core
+reports the failure on `huri.status`. With a huri-core or huri-events that
+has no `huri.status` topic, `rag` sends no warning.
 
 ```sh
 pip install -e 'packages/huri-module-rag[rag]'   # from a huri-modules checkout, next to huri-core and huri-events

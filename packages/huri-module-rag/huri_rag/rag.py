@@ -5,7 +5,7 @@ import re
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, AsyncGenerator, Sequence
+from typing import Any, AsyncGenerator, Optional, Sequence
 
 import httpx
 from huri_events.question import RAGQuestion
@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from ray import serve
 from ray.serve import handle
 
+import huri_core.core.events
 from huri_core.core.module import ModuleWithHandle, ModuleWithId
 
 from .memory_maintenance import (
@@ -24,7 +25,21 @@ from .memory_maintenance import (
     recency,
     scroll_all,
 )
-from .qdrant_utils import make_qdrant_client
+from .qdrant_utils import is_unreachable, make_qdrant_client
+
+try:
+    from huri_events.status import Status
+except ImportError:
+    Status = None  # type: ignore[assignment, misc]
+
+STATUS_ROUTED = Status is not None and hasattr(huri_core.core.events, "STATUS_TOPIC")
+MEMORY_OFFLINE = "memory_offline"
+
+
+def _note_offline(error: BaseException, offline: Optional[list]) -> None:
+    if offline is not None and is_unreachable(error):
+        offline.append(error)
+
 
 _RETRIABLE_EXC = (
     httpx.ConnectError,
@@ -86,6 +101,7 @@ class RAGDeploymentConfig(BaseModel):
 
     embed_retries: int = 3
     llm_retries: int = 3
+    llm_first_token_timeout: float = 30.0
     retry_base_delay: float = 1.0
 
     memory_collection: str = "conversations"
@@ -245,7 +261,9 @@ class RAGHandle:
                 f"Embedding unexpected schema from {url}: {str(payload)[:1000]}"
             ) from e
 
-    def _get_profile(self, collection: str, _user_id: str) -> list[str]:
+    def _get_profile(
+        self, collection: str, _user_id: str, offline: Optional[list] = None
+    ) -> list[str]:
         """
         Always-on facts about the user (name, etc.).
         """
@@ -267,7 +285,8 @@ class RAGHandle:
                 with_payload=True,
                 with_vectors=False,
             )
-        except Exception:
+        except Exception as e:
+            _note_offline(e, offline)
             return []
         return [t for p in points if (t := (p.payload or {}).get("text", ""))]
 
@@ -320,7 +339,9 @@ class RAGHandle:
             + cfg.memory_w_importance * (importance / 10.0)
         )
 
-    def _search_memories(self, query_vector: list[float], _user_id: str) -> list[str]:
+    def _search_memories(
+        self, query_vector: list[float], _user_id: str, offline: Optional[list] = None
+    ) -> list[str]:
         """Retrieve, re-rank (relevance+recency+importance), reinforce, return
         texts dated and oldest first, for the LLM to prefer the latest."""
 
@@ -341,8 +362,9 @@ class RAGHandle:
                 limit=10,
                 score_threshold=0.2,  # permissive; real filtering is the re-rank
             ).points
-        except Exception:
-            return []  # collection missing / qdrant down → just no memories
+        except Exception as e:  # collection missing / qdrant down → just no memories
+            _note_offline(e, offline)
+            return []
 
         scored = sorted(
             hits,
@@ -691,6 +713,7 @@ class RAGHandle:
         query_vector: list[float],
         collection: str,
         filters: dict | None = None,
+        offline: Optional[list] = None,
     ) -> list[dict]:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
@@ -717,6 +740,7 @@ class RAGHandle:
                 score_threshold=self._cfg.score_threshold,
             ).points
         except Exception as e:  # noqa: BLE001
+            _note_offline(e, offline)
             if collection not in self._warned_collections:
                 self._warned_collections.add(collection)
                 print(
@@ -923,7 +947,7 @@ class RAGHandle:
                 )
                 await asyncio.sleep(delay)
 
-    async def stream(self, query: RAGQuery) -> AsyncGenerator[str, None]:
+    async def stream(self, query: RAGQuery) -> AsyncGenerator[Any, None]:
         """Main streaming entry point — yields LLM text deltas."""
         print(f"[RAG] Question: {query.question}")
 
@@ -935,7 +959,10 @@ class RAGHandle:
             raise
 
         try:
-            chunks = self._search(self._qdrant, query_vector, collection, filters)
+            offline: list = []
+            chunks = self._search(
+                self._qdrant, query_vector, collection, filters, offline=offline
+            )
         except Exception:
             print(f"[RAG] FAILED during Qdrant search:\n{traceback.format_exc()}")
             raise
@@ -943,8 +970,19 @@ class RAGHandle:
         print(f"[RAG] Found {len(chunks)} chunks")
         memories, profile_facts = [], []
         if query.long_term:
-            memories = self._search_memories(query_vector, query._user_id)
-            profile_facts = self._get_profile(collection, query._user_id)
+            memories = self._search_memories(
+                query_vector, query._user_id, offline=offline
+            )
+            profile_facts = self._get_profile(
+                collection, query._user_id, offline=offline
+            )
+        if offline and STATUS_ROUTED:
+            yield Status(
+                "warning",
+                MEMORY_OFFLINE,
+                "My memory is offline: I can answer, but I won't remember you.",
+                "rag",
+            )
         if memories:
             print(f"[RAG] Recalled {len(memories)} memory(ies)")
         if profile_facts:
@@ -972,9 +1010,17 @@ class RAGHandle:
             f"working_notes={len(query.working.notes)})"
         )
         try:
-            async for delta in self._llm_stream(
+            deltas = self._llm_stream(
                 system_prompt, user_prompt, query.preferences, query.history
-            ):
+            )
+            try:
+                first = await asyncio.wait_for(
+                    deltas.__anext__(), self._cfg.llm_first_token_timeout
+                )
+            except StopAsyncIteration:
+                return
+            yield first
+            async for delta in deltas:
                 yield delta
         except Exception:
             print(f"[RAG] FAILED during LLM stream:\n{traceback.format_exc()}")
@@ -1058,7 +1104,7 @@ class RAG(ModuleWithHandle, ModuleWithId):
         # a question asked during an answer waits for it, then knows it.
         self._answer_lock = asyncio.Lock()
 
-    async def process(self, data: RAGQuestion) -> AsyncGenerator[Token, None]:
+    async def process(self, data: RAGQuestion) -> AsyncGenerator[Any, None]:
         """
         Called when a "question" event arrives through the event bus.
         Packages _user_id + question, sends to the stateless RAGHandle.
@@ -1089,11 +1135,17 @@ class RAG(ModuleWithHandle, ModuleWithId):
             stream = self._handle.options(stream=True).stream.remote(query)
             try:
                 async for delta in stream:
+                    if not isinstance(delta, str):
+                        yield delta
+                        continue
                     parts.append(delta)
                     yield Token(text=delta, end=False)
             except (asyncio.CancelledError, GeneratorExit):
                 # Ray Serve does not pass a caller's cancel on to the replica
                 stream.cancel()
+                raise
+            except Exception:
+                yield Token(text="", end=True)
                 raise
             yield Token(text="", end=True)
 
