@@ -237,6 +237,9 @@ def installer_copy(tmp_path, versions=None):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(ROOT / "install.sh", repo)
     shutil.copy(INSTALLER, repo / "scripts")
+    shutil.copy(ROOT / "scripts" / "module_requirements.py", repo / "scripts")
+    for txt in ROOT.glob("*.txt"):  # constraints.txt, requirements*.txt (dry-run install)
+        shutil.copy(txt, repo)
     if versions is None:
         shutil.copy(ROOT / "versions.env", repo)
     else:
@@ -817,7 +820,7 @@ def test_no_sudo_names_only_the_missing_packages(tmp_path):
     assert "--skip-system: git zstd" in out.stdout
 
 
-def plan_on_amd(tmp_path, vram_mb, rocm=True):
+def plan_on_amd(tmp_path, vram_mb, rocm=True, args=("--plan-only",), pkg_mgr="dnf"):
     """The --plan-only run on a faked AMD machine; returns (stdout+stderr, repo)."""
     bin_dir, _ = fake_git(tmp_path)
     repo = installer_copy(tmp_path)
@@ -825,7 +828,7 @@ def plan_on_amd(tmp_path, vram_mb, rocm=True):
     head, tail = script.read_text().rsplit('main "$@"', 1)
     assert not tail.strip()
     fakes = (
-        "detect_os() { OS_NAME=fedora; OS_VERSION=42; PKG_MGR=dnf; IS_WSL=0; }\n"
+        f"detect_os() {{ OS_NAME=fedora; OS_VERSION=42; PKG_MGR={pkg_mgr}; IS_WSL=0; }}\n"
         "detect_host() { CPU_CORES=8; RAM_TOTAL_MB=32768; RAM_FREE_MB=30000; "
         "DISK_FREE_MB=500000; }\n"
         f'detect_python() {{ PY_BIN="{sys.executable}"; PY_VERSION=3.12.0; }}\n'
@@ -836,7 +839,7 @@ def plan_on_amd(tmp_path, vram_mb, rocm=True):
     )
     script.write_text(head + fakes + 'main "$@"\n')
     out = subprocess.run(
-        [str(repo / "install.sh"), "--plan-only", "--profile", "amd"],
+        [str(repo / "install.sh"), *args, "--profile", "amd"],
         cwd=repo,
         env=env_with(bin_dir),
         stdin=subprocess.DEVNULL,
@@ -846,6 +849,14 @@ def plan_on_amd(tmp_path, vram_mb, rocm=True):
     )
     assert out.returncode == 0, out.stdout + out.stderr
     return out.stdout + out.stderr, repo
+
+
+def dry_install_without_rocm(tmp_path, *flags):
+    """A --dry-run install where the plan counts on installing ROCm (pacman) and
+    the runtime is still missing when the python stage starts."""
+    return plan_on_amd(
+        tmp_path, 8176, rocm=False, pkg_mgr="pacman", args=("--dry-run", "--yes", *flags)
+    )
 
 
 def plan_env(repo):
@@ -893,6 +904,25 @@ def test_an_amd_gpu_without_the_rocm_runtime(tmp_path):
     assert "the ROCm 7.2 runtime is missing" in out, out
     assert "install the runtime" in out, out
     assert plan_env(repo)["HURI_GESTURE_DEVICE"] == "off"
+
+
+def test_gestures_are_off_when_the_rocm_runtime_is_missing_at_install_time(tmp_path):
+    out, _ = dry_install_without_rocm(tmp_path)
+    assert "EMAGE →" not in out, out
+    assert "no ROCm 7.2 runtime found" in out, out
+    assert "gestures are off: ROCm runtime missing" in out, out
+    assert "--force-gesture" in out.split("gestures are off")[1], out
+    assert "module requirements (cpu:" in out, out
+    reqs = re.search(r"module requirements \(cpu: ([^)]*)\)", out).group(1)
+    assert "mov" not in reqs.split(","), out
+
+
+def test_forced_gestures_run_on_the_cpu_when_the_rocm_runtime_is_missing(tmp_path):
+    out, _ = dry_install_without_rocm(tmp_path, "--force-gesture")
+    assert "EMAGE →" in out, out
+    assert "gestures forced onto the CPU: ROCm runtime missing" in out, out
+    reqs = re.search(r"module requirements \(cpu: ([^)]*)\)", out).group(1)
+    assert "mov" in reqs.split(","), out
 
 
 def plan_on(tmp_path, total_mb, free_mb, *flags):
