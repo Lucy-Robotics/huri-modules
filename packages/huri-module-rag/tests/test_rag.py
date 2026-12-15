@@ -113,8 +113,7 @@ def test_an_interrupted_rag_answer_stops_on_the_replica():
         assert rag.history[-2]["content"] == "What is HuRI?"
 
         assert rag.history[-1]["role"] == "assistant"
-        assert "Hi" in rag.history[-1]["content"]
-        assert "[interrupted]" in rag.history[-1]["content"]
+        assert rag.history[-1]["content"] == "Hi [interrupted]"
 
     asyncio.run(run())
 
