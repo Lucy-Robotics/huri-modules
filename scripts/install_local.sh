@@ -27,9 +27,9 @@
 # editable from a local checkout given as HURI_CORE_PATH=/path/to/huri-core.
 # The curated events and modules (packages/*, with huri-hub: `huri hub`) are
 # installed editable from this checkout. huri-cli, the reference client (a use
-# case of HuRI, not part of it), comes the same way as huri-core: from
-# https://github.com/Lucy-Robotics/HuRI-CLI at HURI_CLI_REF, or editable from
-# HURI_CLI_PATH; --no-cli leaves it out.
+# case of HuRI, not part of it, so not pinned here), is its newest release on
+# PyPI that supports the huri-core and huri-events just installed, or editable
+# from HURI_CLI_PATH; --no-cli leaves it out.
 #
 # No git network call here ever prompts for credentials (a missing or private
 # repository answers 401, and git would ask): see the environment set below.
@@ -82,15 +82,12 @@ else HURI_CORE_REF_FROM="versions.env"; fi
 HURI_CORE_REF="${HURI_CORE_REF:-$(versions_get HURI_CORE_REF)}"
 HURI_CORE_PATH="${HURI_CORE_PATH:-}"
 # huri-cli: the reference client, installed unless --no-cli.
-HURI_CLI_GIT="https://github.com/Lucy-Robotics/HuRI-CLI.git"
-if [[ -n "${HURI_CLI_REF:-}" ]]; then HURI_CLI_REF_FROM="the environment"
-else HURI_CLI_REF_FROM="versions.env"; fi
-HURI_CLI_REF="${HURI_CLI_REF:-$(versions_get HURI_CLI_REF)}"
 HURI_CLI_PATH="${HURI_CLI_PATH:-}"
-# The commits the refs name, resolved by resolve_refs when installing (never by
-# --plan-only or --dry-run, which make no network call).
+# Set when huri-cli could not be installed: verify warns, the client hint changes.
+CLI_UNAVAILABLE=0
+# The commit HURI_CORE_REF names, resolved by resolve_refs when installing
+# (never by --plan-only or --dry-run, which make no network call).
 HURI_CORE_SHA=""
-HURI_CLI_SHA=""
 
 # --- Pinned versions (kept in sync with deploy/) -----------------------------
 
@@ -252,8 +249,11 @@ no Ollama/Qdrant is installed for it, and it costs no local VRAM/RAM)
       --force-emo         Keep prosody/emotion even when RAM is tight
       --modules LIST      Explicit module allow-list instead of the planned one,
                           e.g. --modules vad,stt,tag,qag,rag  (text pipeline) or
-                          --modules rag (text in, text out). Subset of:
-                          vad,stt,tag,emo,eag,qag,rag,tts,mov
+                          --modules rag (text in, text out). Any module
+                          of registry.toml (tts_cosyvoice through --tts-engine);
+                          hub modules get no budget or model. The modules in
+                          .huri-local/modules.enabled (huri hub enable) are
+                          added to the list, or to the planned one without it
       --stt-device D      gpu | cpu — override where speech-to-text runs
 
 Install
@@ -278,8 +278,8 @@ Environment
   HURI_CORE_REF=REF       huri-core git ref to install (default: HURI_CORE_REF
                           in versions.env at the repository root)
   HURI_CLI_PATH=DIR       Install huri-cli editable from this local checkout
-  HURI_CLI_REF=REF        huri-cli git ref to install (default: HURI_CLI_REF in
-                          versions.env)
+                          (default: its newest PyPI release that supports the
+                          installed huri-core and huri-events)
   Git never prompts for credentials: a repository it cannot read fails the
   install with a message naming the ref to fix. --plan-only stays offline.
 
@@ -287,6 +287,7 @@ Outputs
   .huri-local/                    plan.env, env.sh, start.sh, stop.sh, status.sh
   config/huri_local.generated.yaml       Ray Serve config for this machine
   config/client_local.generated.yaml     matching client config
+  (read) .huri-local/modules.enabled     modules added to the plan by huri hub
 USAGE
 }
 
@@ -342,15 +343,10 @@ if [[ -n "$HURI_CORE_PATH" ]]; then
 elif [[ -z "$HURI_CORE_REF" ]]; then
   echo "no huri-core ref: no HURI_CORE_REF in $VERSIONS_FILE (or the environment)" >&2; exit 2
 fi
-if (( ! INSTALL_CLI )); then
-  :
-elif [[ -n "$HURI_CLI_PATH" ]]; then
+if (( INSTALL_CLI )) && [[ -n "$HURI_CLI_PATH" ]]; then
   [[ -f "$HURI_CLI_PATH/pyproject.toml" && -d "$HURI_CLI_PATH/huri_cli" ]] \
     || { echo "HURI_CLI_PATH='$HURI_CLI_PATH' is not a huri-cli checkout" >&2; exit 2; }
   HURI_CLI_PATH="$(readlink -f "$HURI_CLI_PATH")"
-elif [[ -z "$HURI_CLI_REF" ]]; then
-  echo "no huri-cli ref: no HURI_CLI_REF in $VERSIONS_FILE (or the environment);" \
-    "set one, or pass --no-cli" >&2; exit 2
 fi
 
 # An API key given on an earlier run lives in .huri-local/secrets.env; reload it
@@ -495,14 +491,28 @@ declare -A MODULE_NEEDS=(
   [qag]="tag rag" [rag]="" [tts]="rag" [mov]="tts"
 )
 module_set_problems() { # "a,b,c" -> one line per missing module, none if it answers
-  local set=",$1," m need
+  local set=",$1," m need topic o
   local -a mods
   IFS=',' read -r -a mods <<<"$1"
   (( ${#mods[@]} )) || { echo "  no module: rag is the one that answers"; return; }
   for m in "${mods[@]}"; do
-    for need in ${MODULE_NEEDS[$m]}; do
-      [[ "$set" == *",$need,"* ]] || echo "  $m needs $need"
+    if [[ -n "${MODULE_NEEDS[$m]+set}" ]]; then
+      for need in ${MODULE_NEEDS[$m]}; do
+        [[ "$set" == *",$need,"* ]] || echo "  $m needs $need"
+      done
+      continue
+    fi
+    # A hub module: its input must come from a module of the set or the client
+    # (which sends what client_config says: audio with vad, questions with rag).
+    topic="$(manifest_port "$m" input)"
+    [[ -z "$topic" ]] && continue
+    [[ "$topic" == huri.audio.in && "$set" == *",vad,"* ]] && continue
+    [[ "$topic" == huri.question && "$set" == *",rag,"* ]] && continue
+    local fed=0
+    for o in "${mods[@]}"; do
+      [[ "$(manifest_port "$o" output)" == "$topic" ]] && { fed=1; break; }
     done
+    (( fed )) || echo "  $m needs $topic, which no module of this set emits"
   done
 }
 served_modules() { # P_MODULES with the engine's TTS module name
@@ -510,6 +520,45 @@ served_modules() { # P_MODULES with the engine's TTS module name
   IFS=',' read -r -a mods <<<"$P_MODULES"
   for m in "${mods[@]}"; do [[ "$m" == "tts" ]] && m="$(tts_module)"; out+=("$m"); done
   (IFS=,; echo "${out[*]}")
+}
+
+# The modules `huri hub enable` recorded (shared contract with huri-hub): one
+# name per line, blank lines and # comments ignored. Dies naming a bad line.
+ENABLED_FILE=".huri-local/modules.enabled"
+enabled_modules() {
+  local line n=0
+  [[ -f "$REPO_ROOT/$ENABLED_FILE" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    line="$(sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$line")"
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_.:]*$ ]] ||
+      die "$ENABLED_FILE line $n: '$line' is not a module name (one per line)"
+    echo "$line"
+  done <"$REPO_ROOT/$ENABLED_FILE"
+}
+served_modules_listed() { # served_modules without what no packages/ dir has
+  local m
+  for m in $(served_modules | tr ',' ' '); do
+    [[ ",$P_UNLISTED," == *",$m,"* ]] || echo "$m"
+  done | paste -sd,
+}
+
+# shortcut: every registry module is a packages/ package of this repo (source =
+# path, true for all 18 today); a git/submodule source would fail later in
+# module_requirements.py; handle it when the first one is listed.
+registry_modules() { # every [[module]] name of registry.toml
+  awk '/^\[/ { inb = ($0 == "[[module]]") } inb && /^name = / { sub(/ *#.*/, ""); gsub(/^name = "|"$/, ""); print }' \
+    "$REPO_ROOT/registry.toml"
+}
+manifest_port() { # <module> input|output -> that port's topic, empty when it has none
+  local f
+  for f in "$REPO_ROOT"/packages/*/*/huri_module.toml \
+           "$REPO_ROOT"/packages/*/*/manifests/*/huri_module.toml; do
+    grep -sqx "name = \"$1\"" "$f" || continue
+    sed -n "s/^$2 = { topic = \"\([^\"]*\)\".*/\1/p" "$f"
+    return
+  done
 }
 
 # --- ROCm helpers ------------------------------------------------------------
@@ -773,15 +822,12 @@ resolve_ref() {
   printf '%s\n' "$sha"
 }
 
-# resolve_refs — HURI_CORE_SHA and HURI_CLI_SHA, for what is installed from git.
+# resolve_refs — HURI_CORE_SHA, when huri-core is installed from git.
 # Only when installing for real: --plan-only and --dry-run stay offline.
 resolve_refs() {
   (( DRY_RUN || PLAN_ONLY )) && return 0
   if [[ -z "$HURI_CORE_PATH" && -z "$HURI_CORE_SHA" ]]; then
     HURI_CORE_SHA="$(resolve_ref huri-core "$HURI_CORE_GIT" "$HURI_CORE_REF" HURI_CORE_PATH)" || exit 1
-  fi
-  if (( INSTALL_CLI )) && [[ -z "$HURI_CLI_PATH" && -z "$HURI_CLI_SHA" ]]; then
-    HURI_CLI_SHA="$(resolve_ref huri-cli "$HURI_CLI_GIT" "$HURI_CLI_REF" HURI_CLI_PATH)" || exit 1
   fi
 }
 
@@ -802,8 +848,33 @@ cli_source() {
   elif [[ -n "$HURI_CLI_PATH" ]]; then
     printf 'editable from %s (HURI_CLI_PATH)\n' "$HURI_CLI_PATH"
   else
-    printf 'git ref %s%s of %s\n' "$HURI_CLI_REF" \
-      "${HURI_CLI_SHA:+ (${HURI_CLI_SHA:0:12})}" "${HURI_CLI_GIT%.git}"
+    printf 'newest PyPI release that supports this huri-core\n'
+  fi
+}
+
+# install_cli PIP_ARGS... — the reference client, huri-cli (its own repository:
+# a use case of HuRI, not pinned here), once huri-core and huri-events are in.
+# From PyPI: its newest release whose ranges accept them. They are pinned to
+# what is installed, or pip could downgrade core to fit an older client;
+# --upgrade so a re-run picks up a newer release. When no release fits, the
+# server is installed without the client (CLI_UNAVAILABLE=1, a warning).
+install_cli() {
+  if (( ! INSTALL_CLI )); then
+    note "huri-cli skipped (--no-cli)"; return 0
+  fi
+  info "  huri-cli ($(cli_source))"
+  if [[ -n "$HURI_CLI_PATH" ]]; then
+    run "$PIP" install "$@" -e "$HURI_CLI_PATH"; return
+  fi
+  local pins="$STATE_DIR/cli-constraints.txt"
+  (( DRY_RUN )) || "$VPY" -c 'from importlib.metadata import version as v
+for d in ("huri-core", "huri-events"): print(f"{d}=={v(d)}")' >"$pins"
+  if ! run "$PIP" install "$@" -c "$pins" --upgrade huri-cli; then
+    # No older huri-cli left behind that rejects this core.
+    run "$PIP" uninstall -y huri-cli || true
+    CLI_UNAVAILABLE=1
+    warn "no huri-cli release on PyPI supports $(tr '\n' ' ' <"$pins")(or PyPI" \
+      "is unreachable, see $LOG_FILE): installed without the client"
   fi
 }
 
@@ -1137,21 +1208,45 @@ plan() {
     esac
   fi
 
-  if [[ -n "$MODULES_OVERRIDE" ]]; then
-    local known="vad stt tag emo eag qag rag tts mov" m bad=()
-    local -a wanted=()
-    IFS=',' read -r -a wanted <<<"$MODULES_OVERRIDE"
-    for m in "${wanted[@]}"; do
+  local -a enabled=()
+  local enabled_text
+  enabled_text="$(enabled_modules)" || exit 1  # die inside $() only ends the subshell
+  [[ -n "$enabled_text" ]] && mapfile -t enabled <<<"$enabled_text"
+  P_UNLISTED=""
+  if [[ -n "$MODULES_OVERRIDE" || ${#enabled[@]} -gt 0 ]]; then
+    local known m bad=() src="--modules"
+    known="$(registry_modules | tr '\n' ' ')"
+    known="${known% }"
+    local -a asked=() wanted=()
+    IFS=',' read -r -a asked <<<"${MODULES_OVERRIDE:-$P_MODULES}"
+    for m in "${asked[@]}"; do
       m="${m// /}"
       [[ -z "$m" ]] && continue
       [[ " $known " == *" $m "* ]] || bad+=("$m")
     done
     (( ${#bad[@]} )) && die "--modules lists unknown module(s): ${bad[*]}. Known: $known"
-    P_MODULES="$(IFS=,; echo "${wanted[*]// /}")"
-    P_MODULES="$(echo "$P_MODULES" | tr -s ',' | sed 's/^,//; s/,$//')"
+    [[ ",${MODULES_OVERRIDE// /}," == *",tts_cosyvoice,"* ]] &&
+      die "--modules: tts_cosyvoice is not listed by name, use tts with --tts-engine cosyvoice"
+    mapfile -t enabled < <(printf '%s\n' "${enabled[@]}" | awk 'NF && !seen[$0]++')
+    for m in "${enabled[@]}"; do
+      [[ "$m" == tts_cosyvoice ]] &&
+        die "$ENABLED_FILE: tts_cosyvoice is not listed by name, use tts with --tts-engine cosyvoice"
+      [[ " $known " == *" $m "* ]] || P_UNLISTED="${P_UNLISTED:+$P_UNLISTED,}$m"
+    done
+    [[ ${#enabled[@]} -gt 0 ]] && src="$ENABLED_FILE"
+    [[ ${#enabled[@]} -gt 0 && -n "$MODULES_OVERRIDE" ]] && src="--modules and $ENABLED_FILE"
+    # dedupe in order: --modules (or the planned set) first, then the enabled ones
+    mapfile -t wanted < <(printf '%s\n' "${asked[@]// /}" "${enabled[@]}" | awk 'NF && !seen[$0]++')
+    P_MODULES="$(IFS=,; echo "${wanted[*]}")"
+    [[ -n "$P_UNLISTED" ]] &&
+      note "$P_UNLISTED not in registry.toml: kept in HURI_MODULES, not checked"
     local problems
     problems="$(module_set_problems "$P_MODULES")"
-    [[ -n "$problems" ]] && die "--modules $P_MODULES cannot answer:
+    for m in "${enabled[@]}"; do
+      [[ "$problems" == *"  $m needs"* ]] &&
+        problems+=$'\n'"  ($m comes from $ENABLED_FILE)"
+    done
+    [[ -n "$problems" ]] && die "$src $P_MODULES cannot answer:
 $problems
 e.g. --modules rag (text), vad,stt,tag,qag,rag (voice), add emo,eag for the
 emotion and tts (then mov) to hear the answer"
@@ -1161,7 +1256,9 @@ emotion and tts (then mov) to hear the answer"
       local name="${m%%:*}" dev flag="${m##*:}" why
       m="${m#*:}"; dev="P_${m%%:*}_DEV"; why="P_${m%%:*}_WHY"
       if [[ ",$P_MODULES," == *",$name,"* && "${!dev}" == "off" ]]; then
-        die "--modules lists $name, but the plan turned it off on this machine (${!why}): add --force-$flag to keep it"
+        local hint=""
+        [[ "$src" == *modules.enabled* ]] && hint=", or huri hub disable $name"
+        die "$src lists $name, but the plan turned it off on this machine (${!why}): add --force-$flag to keep it$hint"
       fi
     done
     # Keep the device plan consistent with the explicit list, so the budgets and
@@ -1306,8 +1403,17 @@ report_plan() {
   printf '    %-22s %s\n' "modules registered" "$(served_modules)"
   printf '    %-22s %s\n' "client" "$( ((INSTALL_CLI)) \
     && echo "huri-cli ($(cli_source))" || echo "none (--no-cli)")"
-  printf '    %-22s %s GiB needed / %s GiB present\n' "ram" "$(mb_to_gb $P_RAM_NEED)" "$(mb_to_gb $RAM_TOTAL_MB)"
+  printf '    %-22s %s GiB needed / %s GiB available (%s GiB total)\n' "ram" \
+    "$(mb_to_gb $P_RAM_NEED)" "$(mb_to_gb $RAM_FREE_MB)" "$(mb_to_gb $RAM_TOTAL_MB)"
   printf '    %-22s %s GiB needed / %s GiB free\n' "disk" "$(mb_to_gb $P_DISK_NEED)" "$(mb_to_gb $DISK_FREE_MB)"
+  if (( RAM_FREE_MB < P_RAM_NEED )); then
+    warn "only $(mb_to_gb $RAM_FREE_MB) GiB is free of the $(mb_to_gb $P_RAM_NEED) GiB the plan needs"
+    if [[ "$P_LLM_DEV" == "cpu" && "$LLM_MODEL" != "qwen2.5:1.5b" ]]; then
+      note "close other applications, or pass a smaller --llm-model (e.g. --llm-model qwen2.5:1.5b)"
+    else
+      note "close other applications"
+    fi
+  fi
   if [[ "$GPU_VENDOR" != "none" ]]; then
     printf '    %-22s ray --num-gpus=%s · fractions tts=%s gesture=%s stt=%s\n' \
       "gpu scheduling" "$P_RAY_GPUS" "$P_TTS_FRAC" "$P_GES_FRAC" "$P_STT_FRAC"
@@ -1374,7 +1480,7 @@ HURI_STT_FRAC=$P_STT_FRAC
 HURI_VENV=$VENV_DIR
 HURI_PYTHON=$PY_BIN
 HURI_CORE_REF=$HURI_CORE_REF
-HURI_CLI=$( ((INSTALL_CLI)) && echo "${HURI_CLI_PATH:-$HURI_CLI_REF}" || echo none)
+HURI_CLI=$( ((INSTALL_CLI)) && echo "${HURI_CLI_PATH:-pypi}" || echo none)
 EOF
 }
 
@@ -1449,6 +1555,20 @@ https://repo.radeon.com/rocm/apt/$ROCM_VERSION $codename main' \
     | ${sudo_cmd:+$sudo_cmd }tee /etc/apt/sources.list.d/rocm.list >/dev/null"
 }
 
+# pkg_installed <name> — true when $PKG_MGR reports <name> (or a package providing
+# it) installed. False when it cannot tell: the caller then installs it, a no-op
+# if present. Read-only, so deliberately not through run(): a dry run shows the
+# real plan.
+pkg_installed() {
+  # shellcheck disable=SC2016  # ${db:...} is dpkg-query's format, not ours
+  case "$PKG_MGR" in
+    apt)        have dpkg-query && [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" == installed ]] ;;
+    dnf|zypper) have rpm    && rpm -q --whatprovides "$1" >/dev/null 2>&1 ;;
+    pacman)     have pacman && pacman -T "$1" >/dev/null 2>&1 ;;
+    *)          return 1 ;;
+  esac
+}
+
 install_system_packages() {
   stage_enabled system || return 0
   (( SKIP_SYSTEM )) && { note "system packages skipped (--skip-system)"; return 0; }
@@ -1461,32 +1581,39 @@ install_system_packages() {
     return 0
   fi
 
-  # These packages are not optional — webrtcvad and the ROCm runtime are hard
-  # requirements — so a missing sudo has to stop the install, not warn and carry
-  # on until pip fails with something unrelated.
-  local sudo_cmd=""
-  [[ $EUID -ne 0 ]] && sudo_cmd="sudo"
-  if [[ -n "$sudo_cmd" ]]; then
-    if ! have sudo; then
-      die "no sudo and not root. Install these yourself, then re-run with --skip-system: ${pkgs[*]}"
-    elif ! sudo -n true 2>/dev/null; then
-      note "sudo will ask for your password"
+  local missing=() p
+  for p in "${pkgs[@]}"; do pkg_installed "$p" || missing+=("$p"); done
+
+  if (( ${#missing[@]} )); then
+    # These packages are not optional — webrtcvad and the ROCm runtime are hard
+    # requirements — so a missing sudo has to stop the install, not warn and carry
+    # on until pip fails with something unrelated.
+    local sudo_cmd=""
+    [[ $EUID -ne 0 ]] && sudo_cmd="sudo"
+    if [[ -n "$sudo_cmd" ]]; then
+      if ! have sudo; then
+        die "no sudo and not root. Install these yourself, then re-run with --skip-system: ${missing[*]}"
+      elif ! sudo -n true 2>/dev/null; then
+        note "sudo will ask for your password"
+      fi
     fi
+
+    [[ "$PKG_MGR" == "apt" && "$GPU_VENDOR" == "amd" ]] && add_rocm_apt_repo
+
+    info "  installing: ${missing[*]}"
+    case "$PKG_MGR" in
+      apt)    run ${sudo_cmd:+$sudo_cmd} apt-get update -qq
+              run ${sudo_cmd:+$sudo_cmd} env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" ;;
+      dnf)    run ${sudo_cmd:+$sudo_cmd} dnf install -y "${missing[@]}" ;;
+              # -Sy, not -S: without a synced database --needed can resolve against
+              # a stale index and fail on a package that does exist.
+      pacman) run ${sudo_cmd:+$sudo_cmd} pacman -Sy --needed --noconfirm "${missing[@]}" ;;
+      zypper) run ${sudo_cmd:+$sudo_cmd} zypper install -y "${missing[@]}" ;;
+    esac
+    ok "system packages ready"
+  else
+    ok "system packages already installed"
   fi
-
-  [[ "$PKG_MGR" == "apt" && "$GPU_VENDOR" == "amd" ]] && add_rocm_apt_repo
-
-  info "  installing: ${pkgs[*]}"
-  case "$PKG_MGR" in
-    apt)    run ${sudo_cmd:+$sudo_cmd} apt-get update -qq
-            run ${sudo_cmd:+$sudo_cmd} env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" ;;
-    dnf)    run ${sudo_cmd:+$sudo_cmd} dnf install -y "${pkgs[@]}" ;;
-            # -Sy, not -S: without a synced database --needed can resolve against
-            # a stale index and fail on a package that does exist.
-    pacman) run ${sudo_cmd:+$sudo_cmd} pacman -Sy --needed --noconfirm "${pkgs[@]}" ;;
-    zypper) run ${sudo_cmd:+$sudo_cmd} zypper install -y "${pkgs[@]}" ;;
-  esac
-  ok "system packages ready"
 
   # ROCm talks to the kernel through /dev/kfd and /dev/dri/renderD*. On Ubuntu
   # those are 0660 root:render, so group membership is a hard requirement there;
@@ -1592,7 +1719,7 @@ install_python_deps() {
   [[ "$GPU_VENDOR" == "nvidia" || "$GPU_VENDOR" == "amd" ]] && variant="$GPU_VENDOR"
   local modules_req="$STATE_DIR/requirements-modules.generated.txt" merged
   if ! merged="$("$PY_BIN" "$REPO_ROOT/scripts/module_requirements.py" \
-                  --variant "$variant" --modules "$(served_modules)" 2>&1)"; then
+                  --variant "$variant" --modules "$(served_modules_listed)" 2>&1)"; then
     err "the planned modules cannot be installed together on this $variant host:"
     local line
     while IFS= read -r line; do note "$line"; done <<<"$merged"
@@ -1678,22 +1805,8 @@ install_python_deps() {
   for pkg in "$REPO_ROOT"/packages/*/; do
     run "$PIP" install "${C[@]}" --no-deps -e "$pkg"
   done
-  # The reference client, huri-cli (its own repository: a use case of HuRI),
-  # after huri-core and huri-events, which it depends on: its version ranges
-  # must accept them, or this is a resolver error. Like core, --force-reinstall
-  # --no-deps then a plain pass, so a re-run picks up the commit a branch is at.
-  if (( INSTALL_CLI )); then
-    info "  huri-cli ($(cli_source))"
-    if [[ -n "$HURI_CLI_PATH" ]]; then
-      run "$PIP" install "${C[@]}" -e "$HURI_CLI_PATH"
-    else
-      local cli="huri-cli @ git+$HURI_CLI_GIT@${HURI_CLI_SHA:-$HURI_CLI_REF}"
-      run "$PIP" install "${C[@]}" --force-reinstall --no-deps "$cli"
-      run "$PIP" install "${C[@]}" "$cli"
-    fi
-  else
-    note "huri-cli skipped (--no-cli)"
-  fi
+  # The reference client, after huri-core and huri-events, which it depends on.
+  install_cli "${C[@]}"
 
   # 3. (The ROCm CTranslate2 wheel is installed in step 1, alongside torch; the
   #    AMD requirements file is installed last, in step 5 — see the note there.)
@@ -1742,7 +1855,7 @@ install_python_deps() {
   # 7. The planned modules' own requirements for this hardware (merged above).
   #    Mostly satisfied by the steps before; what it adds is that the module
   #    packages are the reference for their dependencies.
-  info "  module requirements ($variant: $(served_modules))"
+  info "  module requirements ($variant: $(served_modules_listed))"
   local idx=()
   [[ "$variant" == "nvidia" ]] \
     && idx=(--extra-index-url "$TORCH_CUDA_INDEX" --extra-index-url https://pypi.ngc.nvidia.com)
@@ -2110,9 +2223,31 @@ install_services() {
 # are the ones the server enables (HURI_MODULES), and only the topics they
 # consume (send) and emit (subscribe). The server refuses a session that names
 # a module it does not run or subscribes to a topic nobody emits.
+# A hub module (not curated) comes in with its name only; its input is fed by
+# the bus (module_set_problems checked it), and its output is subscribed when
+# huri-cli can show it. One the server would refuse or that would double the
+# voice is left as a comment for the operator.
 client_config() {
   local planned=",$P_MODULES,"
   in_plan() { [[ "$planned" == *",$1,"* ]]; }
+  local -a hub=() left=()
+  local m topic
+  for m in ${P_MODULES//,/ }; do
+    [[ -n "${MODULE_NEEDS[$m]+set}" ]] && continue
+    if [[ ",${P_UNLISTED:-}," == *",$m,"* ]]; then
+      # No manifest: an unfed input would make the server refuse the session.
+      left+=("$m: not in registry.toml, add it by hand")
+    elif [[ "$m" == tts_phonemes ]] && in_plan tts; then
+      # Wired instead of tts: both would speak every answer.
+      left+=("$m: replaces tts, swap it for tts by hand")
+    elif [[ "$m" == think_say ]] && ! { in_plan tts && [[ "$TTS_ENGINE" == piper ]]; }; then
+      # It raises at session start without a voice; HURI_PIPER_VOICE is set
+      # for a Piper tts only (generate_configs).
+      left+=("$m: needs a Piper voice (args: {voice: <path.onnx>}), add it by hand")
+    else
+      hub+=("$m")
+    fi
+  done
   echo "# Client config generated by scripts/install_local.sh — modules match"
   echo "# HURI_MODULES in config/huri_local.generated.yaml ($(served_modules))."
   echo "huri_url: ws://localhost:8000/session"
@@ -2123,11 +2258,39 @@ client_config() {
   in_plan vad && send+=(huri.audio.in)
   in_plan rag && send+=(huri.question)
   echo "send: [$(IFS=,; echo "${send[*]}" | sed 's/,/, /g')]"
+  # A hub module fed only by one left out above would make the server refuse
+  # the session (check_session): leave it out too, until nothing changes.
+  # shortcut: one input per manifest (manifest_port), true of all of them today.
+  local changed=$(( ${#hub[@]} > 0 )) produced o
+  local -a kept
+  while (( changed )); do
+    changed=0; produced=" ${send[*]} "; kept=()
+    for o in ${P_MODULES//,/ }; do
+      [[ -n "${MODULE_NEEDS[$o]+set}" || " ${hub[*]} " == *" $o "* ]] &&
+        produced+="$(manifest_port "$o" output) "
+    done
+    for m in "${hub[@]}"; do
+      topic="$(manifest_port "$m" input)"
+      if [[ -z "$topic" || "$produced" == *" $topic "* ]]; then  # no input: needs nothing
+        kept+=("$m")
+      else
+        left+=("$m: its input $topic only comes from a module left out above")
+        changed=1
+      fi
+    done
+    hub=("${kept[@]}")
+  done
   # huri.question is what the server understood, printed by huri-cli as "<< ...".
   in_plan qag && subscribe+=(huri.question)
   in_plan rag && subscribe+=(huri.token)
   in_plan tts && subscribe+=(huri.audio.out)
   in_plan mov && subscribe+=(huri.motion)
+  for m in "${hub[@]}"; do
+    topic="$(manifest_port "$m" output)"
+    # HuRI-CLI huri_cli/main.py RECEIVERS: it refuses any other subscribed topic.
+    [[ " huri.audio.out huri.motion huri.question huri.token " == *" $topic "* ]] || continue
+    [[ " ${subscribe[*]} " == *" $topic "* ]] || subscribe+=("$topic")
+  done
   echo "subscribe: [$(IFS=,; echo "${subscribe[*]}" | sed 's/,/, /g')]"
   echo
   if in_plan vad; then
@@ -2144,7 +2307,7 @@ client_config() {
   echo "  audio_in:"
   echo "    sample_rate: 16000"
   echo "    frame_duration: 0.030"
-  if in_plan tts; then
+  if [[ " ${subscribe[*]} " == *" huri.audio.out "* ]]; then
     echo "  audio_out:"
     echo "    incoming_sample_rate: \${cli.audio_in.sample_rate}"
     echo "    sample_rate: 44100"
@@ -2222,6 +2385,11 @@ client_config() {
     echo "    name: mov"
     echo "    logging: INFO"
   fi
+  for m in "${hub[@]}"; do
+    echo "  $m:"
+    echo "    name: $m"
+  done
+  for m in "${left[@]}"; do echo "  # $m"; done
 }
 
 generate_configs() {
@@ -2481,13 +2649,15 @@ EOF
   fi
 }
 
-# How to talk to the server once it is up: huri-cli, or with --no-cli whatever
-# client the user brings, with the generated session.
+# How to talk to the server once it is up: huri-cli only when it got installed
+# (not --no-cli, not CLI_UNAVAILABLE); otherwise whatever client the user brings.
 client_command() {
-  if (( INSTALL_CLI )); then
-    echo "huri-cli --config config/client_local.generated.yaml"
-  else
+  if (( ! INSTALL_CLI )); then
     echo "<your client> with config/client_local.generated.yaml (huri-cli skipped: --no-cli)"
+  elif (( CLI_UNAVAILABLE )); then
+    echo "<your client> with config/client_local.generated.yaml (huri-cli not installed: no release fits this huri-core, or PyPI is unreachable; see .huri-local/install.log)"
+  else
+    echo "huri-cli --config config/client_local.generated.yaml"
   fi
 }
 
@@ -2528,6 +2698,11 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 "
   fi
 
+  # %q: the values land in a sourced file. Empty URL = local SentenceTransformer.
+  local embed_export
+  embed_export="$(printf 'export HURI_EMBED_MODEL=%q\nexport HURI_EMBED_URL=%q' \
+    "$EMBED_MODEL" "$EMBED_URL_EFF")"
+
   write_file "$STATE_DIR/env.sh" <<EOF
 # shellcheck shell=bash
 # Source this for a shell configured exactly like a Serve replica:
@@ -2536,6 +2711,8 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 #     python -m huri_rag.ingestion --help     # feed the RAG memory
 export HURI_ROOT="$REPO_ROOT"
 export HURI_STATE="$STATE_DIR"
+# The embedding model/endpoint the Serve config's rag uses, for ingestion.
+$embed_export
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
 
@@ -2871,8 +3048,9 @@ PY
 
   # The reference client imports against the installed core and events. Only an
   # error when this run installed it; otherwise (--only verify, --skip-python)
-  # it may have been left out on purpose by an earlier --no-cli.
-  if (( INSTALL_CLI )); then
+  # it may have been left out on purpose by an earlier --no-cli. Already warned
+  # about when no release supports this core.
+  if (( INSTALL_CLI && ! CLI_UNAVAILABLE )); then
     if out="$(PYTHONWARNINGS=ignore "$VPY" -c 'import huri_cli.main' 2>&1)"; then
       ok "huri-cli imports"
     elif stage_enabled python && (( ! SKIP_PYTHON )); then
