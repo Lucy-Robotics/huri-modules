@@ -238,7 +238,8 @@ def installer_copy(tmp_path, versions=None):
     shutil.copy(ROOT / "install.sh", repo)
     shutil.copy(INSTALLER, repo / "scripts")
     shutil.copy(ROOT / "scripts" / "module_requirements.py", repo / "scripts")
-    for txt in ROOT.glob("*.txt"):  # constraints.txt, requirements*.txt (dry-run install)
+    # constraints.txt, requirements*.txt (read by a dry-run install)
+    for txt in ROOT.glob("*.txt"):
         shutil.copy(txt, repo)
     if versions is None:
         shutil.copy(ROOT / "versions.env", repo)
@@ -828,7 +829,8 @@ def plan_on_amd(tmp_path, vram_mb, rocm=True, args=("--plan-only",), pkg_mgr="dn
     head, tail = script.read_text().rsplit('main "$@"', 1)
     assert not tail.strip()
     fakes = (
-        f"detect_os() {{ OS_NAME=fedora; OS_VERSION=42; PKG_MGR={pkg_mgr}; IS_WSL=0; }}\n"
+        "detect_os() { OS_NAME=fedora; OS_VERSION=42; "
+        f"PKG_MGR={pkg_mgr}; IS_WSL=0; }}\n"
         "detect_host() { CPU_CORES=8; RAM_TOTAL_MB=32768; RAM_FREE_MB=30000; "
         "DISK_FREE_MB=500000; }\n"
         f'detect_python() {{ PY_BIN="{sys.executable}"; PY_VERSION=3.12.0; }}\n'
@@ -855,7 +857,11 @@ def dry_install_without_rocm(tmp_path, *flags):
     """A --dry-run install where the plan counts on installing ROCm (pacman) and
     the runtime is still missing when the python stage starts."""
     return plan_on_amd(
-        tmp_path, 8176, rocm=False, pkg_mgr="pacman", args=("--dry-run", "--yes", *flags)
+        tmp_path,
+        8176,
+        rocm=False,
+        pkg_mgr="pacman",
+        args=("--dry-run", "--yes", *flags),
     )
 
 
