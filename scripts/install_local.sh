@@ -85,6 +85,7 @@ HURI_CORE_PATH="${HURI_CORE_PATH:-}"
 HURI_CLI_PATH="${HURI_CLI_PATH:-}"
 # Set when huri-cli could not be installed: verify warns, the client hint changes.
 CLI_UNAVAILABLE=0
+CLI_REASON=""   # why, when probe_cli (not pip) found no client; shown in the hint
 # The commit HURI_CORE_REF names, resolved by resolve_refs when installing
 # (never by --plan-only or --dry-run, which make no network call).
 HURI_CORE_SHA=""
@@ -2699,9 +2700,22 @@ client_command() {
   if (( ! INSTALL_CLI )); then
     echo "<your client> with config/client_local.generated.yaml (huri-cli skipped: --no-cli)"
   elif (( CLI_UNAVAILABLE )); then
-    echo "<your client> with config/client_local.generated.yaml (huri-cli not installed: no release fits this huri-core, or PyPI is unreachable; see .huri-local/install.log)"
+    echo "<your client> with config/client_local.generated.yaml (huri-cli not installed: ${CLI_REASON:-no release fits this huri-core, or PyPI is unreachable; see .huri-local/install.log})"
   else
     echo "huri-cli --config config/client_local.generated.yaml"
+  fi
+}
+
+# When the python stage did not run (--only config, --skip-python), install_cli
+# did not either: judge by the venv, which is also right for a huri-cli the user
+# added by hand. A dry run without a venv can't tell: the stage would install it.
+probe_cli() {
+  if { ! stage_enabled python || (( SKIP_PYTHON )); } \
+     && { (( ! DRY_RUN )) || [[ -d "$VENV_DIR" ]]; } \
+     && [[ ! -x "$VENV_DIR/bin/huri-cli" ]]; then
+    CLI_UNAVAILABLE=1
+    local where="${VENV_DIR#"$REPO_ROOT"/}"
+    [[ -d "$VENV_DIR" ]] && CLI_REASON="huri-cli not found in $where" || CLI_REASON="no $where"
   fi
 }
 
@@ -3093,8 +3107,8 @@ PY
   # The reference client imports against the installed core and events. Only an
   # error when this run installed it; otherwise (--only verify, --skip-python)
   # it may have been left out on purpose by an earlier --no-cli. Already warned
-  # about when no release supports this core.
-  if (( INSTALL_CLI && ! CLI_UNAVAILABLE )); then
+  # about when no release supports this core (but not when probe_cli found none).
+  if (( INSTALL_CLI )) && { (( ! CLI_UNAVAILABLE )) || [[ -n "$CLI_REASON" ]]; }; then
     if out="$(PYTHONWARNINGS=ignore "$VPY" -c 'import huri_cli.main' 2>&1)"; then
       ok "huri-cli imports"
     elif stage_enabled python && (( ! SKIP_PYTHON )); then
@@ -3362,6 +3376,7 @@ main() {
 
   install_system_packages
   install_python_deps
+  probe_cli
   download_models
   install_services
   generate_configs
