@@ -83,6 +83,10 @@ class StreamingTTS(ModuleWithHandle):
                     token.end,
                 )
                 await self._handle.push_text.remote(sid, token.text, token.end)
+                if token.end:  # the next token starts the next utterance
+                    self._session_id = None
+                    self._audio_q = None
+                    self._stream_task = None
 
             if not opened:
                 return
@@ -101,13 +105,6 @@ class StreamingTTS(ModuleWithHandle):
             logger.info("[TTS-client] [%s] utterance complete (%s chunks)", sid, count)
 
             sample_rate = await self._handle.get_sample_rate.remote()
-            # New tokens may arrive while the bus pauses this generator
-            # at its final marker.
-            async with self._push_lock:
-                if self._session_id == sid:
-                    self._session_id = None
-                    self._audio_q = None
-                    self._stream_task = None
             yield Audio(
                 data=np.array([], dtype=np.float32), sample_rate=sample_rate, end=True
             )

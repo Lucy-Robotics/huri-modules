@@ -234,6 +234,45 @@ def test_next_answer_starts_before_the_previous_end_marker_is_resumed():
     asyncio.run(consecutive_answers())
 
 
+def test_next_answer_starts_a_new_session_while_the_previous_tail_is_synthesized():
+    class TailEngine(FakeEngine):
+        """Yields one chunk, then keeps synthesizing the tail until released."""
+
+        def __init__(self):
+            super().__init__()
+            self.release_tail = asyncio.Event()
+
+        async def stream_audio(self, sid):
+            yield Audio(np.ones(10, np.float32), 16000)
+            await self.release_tail.wait()
+            await self.sessions[sid]["done"].wait()
+
+    engine = TailEngine()
+    tts = Engine(StreamHandle(engine))
+
+    async def next_token_mid_tail():
+        first = tts.process(Token("It is sunny.", True))
+        second = None
+        try:
+            assert not (await anext(first)).end
+            # The first utterance's tail is still being synthesized.
+            second = asyncio.create_task(anext(tts.process(Token("Tomorrow", False))))
+            await asyncio.sleep(0.05)
+            assert [s["texts"] for s in engine.sessions.values()] == [
+                ["It is sunny."],
+                ["Tomorrow"],
+            ]
+            engine.release_tail.set()
+            assert (await anext(first)).end
+            assert not (await asyncio.wait_for(second, 1)).end
+        finally:
+            await first.aclose()
+            if second is not None and not second.done():
+                second.cancel()
+
+    asyncio.run(next_token_mid_tail())
+
+
 # Scenario: An interrupted utterance publishes no more audio
 def test_an_interrupted_tts_utterance_stops_on_the_replica():
     handle = StreamHandle(HangingEngine())
