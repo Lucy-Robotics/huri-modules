@@ -1110,7 +1110,6 @@ class RAG(ModuleWithHandle, ModuleWithId):
         Packages _user_id + question, sends to the stateless RAGHandle.
         """
         question_text = data.transcript.text
-
         emotion = data.emotion
         async with self._answer_lock:
             query = RAGQuery(
@@ -1143,28 +1142,47 @@ class RAG(ModuleWithHandle, ModuleWithId):
             except (asyncio.CancelledError, GeneratorExit):
                 # Ray Serve does not pass a caller's cancel on to the replica
                 stream.cancel()
+                # Preserve the partial response when the answer stream is
+                # interrupted.
+                self._record_interrupted_turn(question_text, parts)
                 raise
             except Exception:
                 yield Token(text="", end=True)
                 raise
             yield Token(text="", end=True)
-
             evicted = self._record_turn(question_text, "".join(parts))
-            if self._working:
-                self._folding.extend(evicted)
-                overflow = len(self._folding) - _MAX_PENDING_TURNS * 2
-                if overflow > 0:
-                    del self._folding[:overflow]
-                    print(
-                        f"[RAG] pending memory limit reached: discarded "
-                        f"{overflow // 2} oldest unfolded turn(s)"
-                    )
+            self._extend_folding(evicted)
         # Outside the answer lock: the next question need not wait for it.
         if self._folding:  # also picks up what an earlier fold left
             fold = asyncio.create_task(self._fold_into_working_memory())
             self._folds.add(fold)
             fold.add_done_callback(self._folds.discard)
             await asyncio.shield(fold)
+
+    def _record_interrupted_turn(self, question: str, parts: list[str]) -> None:
+        """
+        Records an interrupted conversation turn by appending an interruption
+        marker to the partial response, saving the turn to history, and
+        extending pending working-memory folds with any evicted messages.
+        """
+        parts.append(" [interrupted]")
+        evicted = self._record_turn(question, "".join(parts))
+        self._extend_folding(evicted)
+
+    def _extend_folding(self, evicted: list[dict]) -> None:
+        """Extend pending folding history and enforce its size limit."""
+        if not self._working:
+            return
+
+        self._folding.extend(evicted)
+
+        overflow = len(self._folding) - _MAX_PENDING_TURNS * 2
+        if overflow > 0:
+            del self._folding[:overflow]
+            print(
+                f"[RAG] pending memory limit reached: discarded "
+                f"{overflow // 2} oldest unfolded turn(s)"
+            )
 
     def _record_turn(self, question: str, answer: str) -> list[dict]:
         answer = answer.strip()

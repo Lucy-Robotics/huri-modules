@@ -110,6 +110,11 @@ def test_an_interrupted_rag_answer_stops_on_the_replica():
         with pytest.raises(asyncio.CancelledError):
             await task
         assert stream.cancel_called.is_set()
+        assert rag.history[-2]["role"] == "user"
+        assert rag.history[-2]["content"] == "What is HuRI?"
+
+        assert rag.history[-1]["role"] == "assistant"
+        assert rag.history[-1]["content"] == "Hi [interrupted]"
 
     asyncio.run(run())
 
