@@ -143,11 +143,14 @@ class GatedLLM(FakeLLM):
         self.blocked_question = "a"
         self.answer_started = asyncio.Event()
         self.blocked_token = None
+        self.block_before_first_token = False
 
     async def stream(self, query):
         self.log.append(f"start {query.question}")
         if query.question == self.blocked_question:
-            if self.blocked_token is None:
+            if self.block_before_first_token:
+                self.queries.append(query)
+            elif self.blocked_token is None:
                 async for delta in super().stream(query):
                     yield delta
             else:
@@ -413,6 +416,39 @@ def test_interrupted_answer_is_included_in_the_next_question_history():
     assert fake.queries[-1].history == [
         {"role": "user", "content": "What is HuRI?"},
         {"role": "assistant", "content": "Hi [interrupted]"},
+    ]
+
+
+def test_cancellation_before_first_token_records_interrupted_answer():
+    async def session():
+        fake = GatedLLM()
+        harness = ModuleHarness(
+            RAG,
+            handle=CancellableHandle(fake),
+            user_id="u",
+        )
+
+        fake.blocked_question = "What is HuRI?"
+        fake.block_before_first_token = True
+        # Leave blocked_token as None so no token is yielded.
+        answer_task = _ask(harness, "What is HuRI?")
+
+        await asyncio.wait_for(fake.answer_started.wait(), 1)
+
+        answer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(answer_task, 1)
+
+        history = list(harness.module.history)
+
+        await harness.finalize()
+        return history
+
+    history = asyncio.run(session())
+
+    assert history[-2:] == [
+        {"role": "user", "content": "What is HuRI?"},
+        {"role": "assistant", "content": "[interrupted]"},
     ]
 
 

@@ -69,7 +69,7 @@ package manager it recognises (`apt`, `pacman`, `dnf`, `zypper`) and `sudo`.
 | -------- | -------------------------------------------------------------------------------------------------- |
 | Python   | **3.10 – 3.12** (3.12 recommended; 3.13+ is not supported yet — `numpy 1.26` has no wheels for it) |
 | Disk     | ~8 GiB for the default voice pipeline, ~20 GiB with CosyVoice TTS                                  |
-| RAM      | ~16 GiB for the default plan; the installer refuses a plan that will not fit                       |
+| RAM      | ~12.5 GiB free for the default model (less picks a smaller one); refuses a plan that cannot fit    |
 | Network  | github.com (huri-core), huggingface.co (models) and the Ollama/PyPI mirrors                        |
 | Optional | An input device if you want speech in, a GPU for faster STT                                        |
 
@@ -108,17 +108,19 @@ works on it. Nothing here is aspirational — these are measured outcomes:
 | **STT** (faster-whisper)                                   | ✅ `int8`, realtime for `base`   | ✅ `float16` | ⚠️ runs on CPU: the ROCm build garbles transcripts |
 | **TTS — piper** (default without an NVIDIA GPU)            | ✅ **~30x faster than realtime** | ✅           | ✅ (runs on CPU; it does not need a GPU)  |
 | **TTS — cosyvoice** (default on NVIDIA with ≥4.4 GiB free) | ⚠️ ~7x _slower_ than realtime    | ✅ `fp16`    | ❌ vocoder faults in a MIOpen convolution |
-| **RAG / LLM** (Ollama)                                     | ✅ tier picked from total RAM    | ✅           | ✅                                        |
+| **RAG / LLM** (Ollama)                                     | ✅ tier picked from free RAM     | ✅           | ✅                                        |
 | **EMO** (prosody)                                          | ✅ always CPU                    | ✅           | ✅                                        |
-| **MOV / gesture** (EMAGE)                                  | ❌ slower than realtime          | ✅           | ❌ not in the ROCm build                  |
+| **MOV / gesture** (EMAGE)                                  | ❌ slower than realtime          | ✅           | ✅ with ROCm, 0.07 s/3 s speech ²         |
 | **THINK** (generated motion, Piper voice) ¹                | ✅ no GPU needed                 | ✅           | ✅                                        |
 | **LIPS** (LAM Audio2Expression) ¹                          | ✅ ONNX int8, ~10x realtime      | ⚠️ not tested yet | ✅ torch, ~23x realtime              |
 
 ¹ Not planned by the installer yet: see [The curated modules](#the-curated-modules).
 
+² Measured on an RX 7700S in HuRI-Playground, not by this repo's benchmarks.
+
 So **a machine with no GPU at all still gets voice in and voice out** — that is
-the point of Piper being the default. A GPU buys faster STT, and on NVIDIA it
-additionally unlocks CosyVoice and gesture generation.
+the point of Piper being the default. A GPU buys faster STT and gesture generation (on AMD
+with the ROCm runtime), and on NVIDIA it additionally unlocks CosyVoice.
 
 ## Choosing what to run
 
@@ -158,6 +160,11 @@ hand: a name not in `registry.toml`, `tts_phonemes` next to `tts` (it replaces
 it), `think_say` without the Piper `tts` whose voice it borrows, and a module
 fed only by one of those (`think_stop` or `lips` on `think_say`'s voice). A module
 enabled after the install reaches that client config at the next `./install.sh`.
+
+On a CPU, the LLM tier is the largest that fits the RAM free when the plan is
+made. A re-run keeps the last plan's tier while it fits the total RAM, so a
+running HuRI does not shrink it; `--llm-model` picks another. A model outside
+the tiers, set by an earlier `--llm-model`, needs `--llm-model` again.
 
 `./install.sh --help` lists every flag.
 
@@ -514,7 +521,7 @@ the modules picked are installed, so the server sees nothing else
 # a server with three modules (each module brings huri-core[server] and huri-events)
 pip install "huri-modules[vad,stt,tts]==0.3.0"
 # a client: the SDK, the curated topics and the reference CLI (no Ray)
-pip install "huri-core[client]>=0.5,<0.6" "huri-events>=0.3,<0.4" huri-cli
+pip install "huri-core[client]>=0.5,<0.6" "huri-events>=0.3,<0.5" huri-cli
 ```
 
 pip installs the default PyTorch build: for a GPU (CUDA, ROCm), for CosyVoice,
@@ -554,6 +561,7 @@ GPU ones ship `requirements-<variant>[.<module>].txt` pins next to it.
 ```sh
 make lint                              # black, isort, flake8, mypy (as CI; `make format` fixes the first two)
 make test                              # pytest: tests/ and packages/*/tests
+make coverage-critical                 # after `pytest --cov=packages --cov-branch`: fails under 75 % on the critical path
 make bench                             # benchmarks: a spoken turn (models faked), the events' wire cost
 make bench-compare                     # the same against origin/dev (BASE=...), fails on a mean >25% slower; RELEASE=<tag> adds a report-only table
 make check                             # both
@@ -631,10 +639,10 @@ just checked out.
 
 ```toml
 [project.entry-points."huri.modules"]
-servo = "huri_servo.module:Servo"          # usable as `name: servo`
+servo = "servo.module:Servo"          # usable as `name: servo`
 
 [project.entry-points."huri.events"]
-"acme.servo_angles" = "huri_servo.events:ServoAngles"
+"acme.servo_angles" = "servo_events:ServoAngles"
 ```
 
 Event topics are namespaced, `<namespace>.<name>`. The curated topics are
@@ -671,8 +679,8 @@ tooling can reason about the module without importing it:
 name = "servo"                     # its huri.modules entry point name
 summary = "Gesture to servo angle arrays"
 input = { topic = "huri.motion", event = "huri_events.motion:Motion" }
-output = { topic = "acme.servo_angles", event = "huri_events_servo:ServoAngles" }  # omit for a terminal module
-events = ["huri-events>=0.3,<0.4", "huri-events-servo>=0.1,<0.2"]                  # optional
+output = { topic = "acme.servo_angles", event = "servo_events:ServoAngles" }  # omit for a terminal module
+events = ["huri-events>=0.3,<0.5", "servo-events>=0.1,<0.2"]                  # optional
 requires = { gpu = false, actuation = false }                                      # optional
 huri_core = ">=0.5,<0.6"
 ```
@@ -760,7 +768,7 @@ says what a listing requires. An entry's `source` is one of two kinds:
 # a curated module of this repository
 source = { path = "packages/huri-module-stt" }
 # a verified third-party module, pinned as a git submodule at a tag
-source = { git = "https://github.com/acme/huri-module-servo", tag = "0.1.0", submodule = "modules/servo" }
+source = { git = "https://github.com/acme/servo", tag = "0.1.0", submodule = "modules/servo" }
 # (optional key: subdirectory = "<dir>", when the package is not at the root of its repository)
 ```
 
@@ -781,14 +789,14 @@ from the entry's `git` URL (in `.gitmodules`) and is at the commit the entry's
 (`git+<git>@<tag>`); a tag the author moves afterwards fails the next CI run:
 
 ```sh
-git submodule add https://github.com/acme/huri-module-servo modules/servo
+git submodule add https://github.com/acme/servo modules/servo
 git -C modules/servo checkout 0.1.0          # the reviewed tag
 git add .gitmodules modules/servo
 ```
 
 Then add its `[[module]]` entry to `registry.toml` — the `name`, `package`,
 `summary`, `huri_core` and `verified` keys of [ACCEPTANCE.md](ACCEPTANCE.md), and
-`source = { git = "https://github.com/acme/huri-module-servo", tag = "0.1.0", submodule = "modules/servo" }`
+`source = { git = "https://github.com/acme/servo", tag = "0.1.0", submodule = "modules/servo" }`
 — install it (`pip install -e modules/servo`, or
 `pip install -e modules/servo/<subdirectory>` when the entry has one;
 `python check_registry.py --install-dirs` prints those directories, which is

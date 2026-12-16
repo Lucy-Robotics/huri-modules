@@ -237,6 +237,10 @@ def installer_copy(tmp_path, versions=None):
     (repo / "scripts").mkdir(parents=True)
     shutil.copy(ROOT / "install.sh", repo)
     shutil.copy(INSTALLER, repo / "scripts")
+    shutil.copy(ROOT / "scripts" / "module_requirements.py", repo / "scripts")
+    # constraints.txt, requirements*.txt (read by a dry-run install)
+    for txt in ROOT.glob("*.txt"):
+        shutil.copy(txt, repo)
     if versions is None:
         shutil.copy(ROOT / "versions.env", repo)
     else:
@@ -817,10 +821,124 @@ def test_no_sudo_names_only_the_missing_packages(tmp_path):
     assert "--skip-system: git zstd" in out.stdout
 
 
-def plan_on(tmp_path, total_mb, free_mb, *flags):
-    """The --plan-only output on a faked CPU-only machine with that much RAM."""
+def plan_on_amd(tmp_path, vram_mb, rocm=True, args=("--plan-only",), pkg_mgr="dnf"):
+    """The --plan-only run on a faked AMD machine; returns (stdout+stderr, repo)."""
     bin_dir, _ = fake_git(tmp_path)
     repo = installer_copy(tmp_path)
+    script = repo / "scripts" / "install_local.sh"
+    head, tail = script.read_text().rsplit('main "$@"', 1)
+    assert not tail.strip()
+    fakes = (
+        "detect_os() { OS_NAME=fedora; OS_VERSION=42; "
+        f"PKG_MGR={pkg_mgr}; IS_WSL=0; }}\n"
+        "detect_host() { CPU_CORES=8; RAM_TOTAL_MB=32768; RAM_FREE_MB=30000; "
+        "DISK_FREE_MB=500000; }\n"
+        f'detect_python() {{ PY_BIN="{sys.executable}"; PY_VERSION=3.12.0; }}\n'
+        'detect_tools() { HAS_DOCKER=""; HAS_OLLAMA=0; }\n'
+        'detect_amd() { GPU_VENDOR=amd; GPU_NAME="AMD Radeon RX 7700S"; '
+        f"GPU_COUNT=1; GPU_VRAM_MB={vram_mb}; }}\n"
+        f"rocm_have_runtime() {{ return {0 if rocm else 1}; }}\n"
+    )
+    script.write_text(head + fakes + 'main "$@"\n')
+    out = subprocess.run(
+        [str(repo / "install.sh"), *args, "--profile", "amd"],
+        cwd=repo,
+        env=env_with(bin_dir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    return out.stdout + out.stderr, repo
+
+
+def dry_install_without_rocm(tmp_path, *flags):
+    """A --dry-run install where the plan counts on installing ROCm (pacman) and
+    the runtime is still missing when the python stage starts."""
+    return plan_on_amd(
+        tmp_path,
+        8176,
+        rocm=False,
+        pkg_mgr="pacman",
+        args=("--dry-run", "--yes", *flags),
+    )
+
+
+def plan_env(repo):
+    lines = (repo / ".huri-local" / "plan.env").read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+def test_an_amd_gpu_with_the_rocm_runtime_and_enough_vram(tmp_path):
+    out, repo = plan_on_amd(tmp_path, 8176)
+    assert re.search(r"mov\s+EMAGE audio\s+gpu\s+2\.1 GiB vram", out), out
+    env = plan_env(repo)
+    assert env["HURI_PROFILE"] == "amd", env
+    assert env["HURI_GESTURE_DEVICE"] == "gpu", env
+    modules = env["HURI_MODULES"].strip("\"'")
+    assert "mov" in modules.replace(",", " ").split(), env
+    reqs = subprocess.run(
+        [
+            sys.executable,
+            "scripts/module_requirements.py",
+            "--variant",
+            "amd",
+            "--modules",
+            modules,
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert reqs.returncode == 0, reqs.stdout + reqs.stderr
+    assert "huri-module-mov (amd)" in reqs.stdout + reqs.stderr
+
+
+def test_an_amd_gpu_without_enough_vram_left(tmp_path):
+    out, repo = plan_on_amd(tmp_path, 2560)
+    assert re.search(
+        r"mov\s+EMAGE audio\s+off.*needs 2\.1 GiB VRAM, only 1\.8 GiB left", out
+    ), out
+    assert plan_env(repo)["HURI_GESTURE_DEVICE"] == "off"
+
+
+def test_an_amd_gpu_without_the_rocm_runtime(tmp_path):
+    out, repo = plan_on_amd(tmp_path, 8176, rocm=False)
+    assert re.search(r"mov\s+EMAGE audio\s+off", out), out
+    assert "the ROCm 7.2 runtime is missing" in out, out
+    assert "install the runtime" in out, out
+    assert plan_env(repo)["HURI_GESTURE_DEVICE"] == "off"
+
+
+def test_gestures_are_off_when_the_rocm_runtime_is_missing_at_install_time(tmp_path):
+    out, _ = dry_install_without_rocm(tmp_path)
+    assert "EMAGE →" not in out, out
+    assert "no ROCm 7.2 runtime found" in out, out
+    assert "gestures are off: ROCm runtime missing" in out, out
+    assert "--force-gesture" in out.split("gestures are off")[1], out
+    assert "module requirements (cpu:" in out, out
+    reqs = re.search(r"module requirements \(cpu: ([^)]*)\)", out).group(1)
+    assert "mov" not in reqs.split(","), out
+
+
+def test_forced_gestures_run_on_the_cpu_when_the_rocm_runtime_is_missing(tmp_path):
+    out, _ = dry_install_without_rocm(tmp_path, "--force-gesture")
+    assert "EMAGE →" in out, out
+    assert "gestures forced onto the CPU: ROCm runtime missing" in out, out
+    reqs = re.search(r"module requirements \(cpu: ([^)]*)\)", out).group(1)
+    assert "mov" in reqs.split(","), out
+
+
+def plan_on(tmp_path, total_mb, free_mb, *flags, plan_env=None):
+    """The --plan-only output on a faked CPU-only machine with that much RAM;
+    plan_env seeds .huri-local/plan.env as an earlier run left it."""
+    bin_dir, _ = fake_git(tmp_path)
+    repo = installer_copy(tmp_path)
+    if plan_env is not None:
+        (repo / ".huri-local").mkdir()
+        (repo / ".huri-local" / "plan.env").write_text(plan_env)
     script = repo / "scripts" / "install_local.sh"
     head, tail = script.read_text().rsplit('main "$@"', 1)
     assert not tail.strip()
@@ -844,11 +962,36 @@ def plan_on(tmp_path, total_mb, free_mb, *flags):
     return out.stdout
 
 
-def test_the_machine_has_the_ram_but_it_is_in_use(tmp_path):
-    out = plan_on(tmp_path, 15360, 3584)
+def test_a_busy_machine_gets_the_largest_tier_that_fits_the_free_ram(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264)
+    assert re.search(
+        r"rag/llm\s+ollama llama3\.2:3b.*left of 11\.0 GiB available RAM", out
+    )
+    assert "spare RAM" not in out
+
+
+def test_a_very_busy_machine_keeps_the_smallest_tier_and_warns(tmp_path):
+    out = plan_on(tmp_path, 16384, 6144)
+    assert re.search(
+        r"rag/llm\s+ollama qwen2\.5:1\.5b.*6\.0 GiB available RAM is short", out
+    )
+    assert "is free of" in out
+
+
+def test_the_user_picks_the_model_on_a_busy_machine(tmp_path):
+    out = plan_on(tmp_path, 15360, 3584, "--llm-model", "mistral:7b")
     assert "ollama mistral:7b" in out
     assert "only 3.5 GiB is free of the 11.9 GiB the plan needs" in out
     assert "close other applications" in out and "--llm-model" in out
+
+
+def test_an_unreadable_free_ram_falls_back_to_the_total(tmp_path):
+    out = plan_on(tmp_path, 15360, 0)
+    assert "ollama mistral:7b" in out
+    assert "left of 15.0 GiB total RAM" in out
+    assert "available RAM" not in out
+    assert re.search(r"ram\s+11\.9 GiB needed / 15\.0 GiB total", out)
+    assert "is free of" not in out
 
 
 def test_enough_ram_is_free(tmp_path):
@@ -862,6 +1005,44 @@ def test_a_user_selected_model_does_not_fit_in_the_free_ram(tmp_path):
     out = plan_on(tmp_path, 65536, 8192, "--llm-model", "qwen2.5:14b")
     assert re.search(r"rag/llm\s+ollama qwen2\.5:14b.*user-selected", out)
     assert "only 8.0 GiB is free of the 16.3 GiB the plan needs" in out
+    assert "left of 8.0 GiB available RAM" in out
+
+
+def test_a_re_run_keeps_the_recorded_model_on_a_busy_machine(tmp_path):
+    out = plan_on(tmp_path, 16384, 3584, plan_env="HURI_LLM_MODEL=mistral:7b\n")
+    assert re.search(r"rag/llm\s+ollama mistral:7b.*kept from the last plan", out)
+    assert "only 3.5 GiB is free of" in out
+
+
+def test_a_re_run_keeps_the_recorded_model_when_a_smaller_tier_fits_free_ram(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264, plan_env="HURI_LLM_MODEL=mistral:7b\n")
+    assert re.search(r"rag/llm\s+ollama mistral:7b.*kept from the last plan", out)
+    assert "llama3.2:3b" not in out
+
+
+def test_a_recorded_model_too_big_for_the_total_ram_is_re_picked(tmp_path):
+    out = plan_on(tmp_path, 16384, 3584, plan_env="HURI_LLM_MODEL=qwen2.5:14b\n")
+    assert re.search(r"rag/llm\s+ollama qwen2\.5:1\.5b.*smallest tier", out)
+    assert "qwen2.5:14b" not in out
+
+
+def test_llm_model_overrides_the_recorded_model(tmp_path):
+    out = plan_on(
+        tmp_path,
+        16384,
+        3584,
+        "--llm-model",
+        "llama3.2:3b",
+        plan_env="HURI_LLM_MODEL=mistral:7b\n",
+    )
+    assert re.search(r"rag/llm\s+ollama llama3\.2:3b.*user-selected", out)
+    assert "mistral:7b" not in out
+
+
+def test_an_unknown_recorded_model_is_not_kept(tmp_path):
+    out = plan_on(tmp_path, 16384, 11264, plan_env="HURI_LLM_MODEL=foo\n")
+    assert re.search(r"rag/llm\s+ollama llama3\.2:3b", out)
+    assert "foo" not in out
 
 
 def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):
@@ -877,24 +1058,3 @@ def test_a_remote_llm_gets_no_smaller_model_hint(tmp_path):
     assert "is free of" in out
     note = next(line for line in out.splitlines() if "close other applications" in line)
     assert "--llm-model" not in note
-
-
-FAKE_QUERY = """#!/bin/sh
-echo "$(basename "$0") $*" >>"{log}"
-for last; do :; done
-case " $MISSING " in *" $last "*) exit 1 ;; esac
-[ "$(basename "$0")" = dpkg-query ] && printf installed
-exit 0
-"""
-
-DNF_PACKAGES = (
-    re.search(r"dnf\)\s+SYS_PKGS=\(([^)]+)\)", INSTALLER.read_text()).group(1).split()
-)
-INSTALL_LINE = {
-    "dnf": "sudo dnf install -y git zstd",
-    "apt": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git zstd",
-    "pacman": "sudo pacman -Sy --needed --noconfirm git zstd",
-    "zypper": "sudo zypper install -y git zstd",
-}
-QUERY_TOOL = {"dnf": "rpm", "apt": "dpkg-query", "pacman": "pacman", "zypper": "rpm"}
-needs_sudo = pytest.mark.skipif(os.geteuid() == 0, reason="root does not use sudo")
