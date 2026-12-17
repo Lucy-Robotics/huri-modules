@@ -7,7 +7,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from huri_rag.rag import RAGDeploymentConfig, RAGHandle
+from huri_events.status import Status
+from huri_rag import rag
+from huri_rag.rag import MEMORY_OFFLINE, RAGDeploymentConfig, RAGHandle, RAGQuery
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 
 def _handle(transport=None, **config):
@@ -239,3 +242,81 @@ def test_the_maintenance_job_scores_like_the_handle():
     from huri_rag.memory_maintenance import strength
 
     assert strength(_memory("m", "ana", 5, 5).payload) == pytest.approx(0.25)
+
+
+def _answering_handle(llm_stream, qdrant=None, **config):
+    rag_handle = _handle(**config)
+    rag_handle._qdrant = qdrant
+    rag_handle._warned_collections = set()
+
+    async def embed(text):
+        return [0.0, 1.0]
+
+    rag_handle._embed = embed
+    rag_handle._resolve_user_context = lambda user: ("documents", None)
+    rag_handle._build_prompt = lambda *args, **kwargs: ("sys", "user")
+    rag_handle._llm_stream = llm_stream
+    return rag_handle
+
+
+def _answer(rag_handle):
+    async def collect():
+        return [d async for d in rag_handle.stream(RAGQuery("ana", "hi"))]
+
+    return asyncio.run(collect())
+
+
+async def _silent_llm(*args):
+    await asyncio.sleep(10)
+    yield "never"
+
+
+async def _quick_llm(*args):
+    yield "Hi"
+
+
+class _NoCollections:
+    def query_points(self, **kwargs):
+        raise UnexpectedResponse(404, "Not Found", b"", httpx.Headers())
+
+    def scroll(self, **kwargs):
+        raise UnexpectedResponse(404, "Not Found", b"", httpx.Headers())
+
+
+class _Unreachable:
+    def query_points(self, **kwargs):
+        raise ResponseHandlingException(ConnectionRefusedError(111, "refused"))
+
+    def scroll(self, **kwargs):
+        raise ResponseHandlingException(ConnectionRefusedError(111, "refused"))
+
+
+def test_an_llm_that_sends_no_first_token_in_time_fails_the_answer():
+    rag_handle = _answering_handle(
+        _silent_llm, _NoCollections(), llm_first_token_timeout=0.05
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        _answer(rag_handle)
+
+
+def test_an_unreachable_qdrant_is_reported_once_before_the_answer(monkeypatch):
+    monkeypatch.setattr(rag, "STATUS_ROUTED", True)
+    out = _answer(_answering_handle(_quick_llm, _Unreachable()))
+    assert out == [
+        Status(
+            "warning",
+            MEMORY_OFFLINE,
+            "My memory is offline: I can answer, but I won't remember you.",
+            "rag",
+        ),
+        "Hi",
+    ]
+
+
+def test_a_missing_collection_is_not_an_offline_memory():
+    assert _answer(_answering_handle(_quick_llm, _NoCollections())) == ["Hi"]
+
+
+def test_a_core_that_cannot_route_statuses_gets_only_the_answer(monkeypatch):
+    monkeypatch.setattr(rag, "STATUS_ROUTED", False)
+    assert _answer(_answering_handle(_quick_llm, _Unreachable())) == ["Hi"]

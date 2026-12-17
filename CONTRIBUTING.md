@@ -16,7 +16,7 @@ specific to huri-modules.
 - **One package, one version, one bump per release**: the first pull request
   that changes a package under `packages/` after its last release bumps the
   `version` in its `pyproject.toml`, and its pins in `meta/pyproject.toml`
-  (`tests/test_metapackage.py` checks them). If that version is not on PyPI
+  (`tests/tooling/test_metapackage.py` checks them). If that version is not on PyPI
   yet, leave it, unless your change needs a bigger bump than the pending one:
   a minor change raises a pending patch to the minor. A change to the wire
   format of `huri-events` is a minor bump while `0.x`
@@ -33,6 +33,7 @@ specific to huri-modules.
   (GPL-3.0, like huri-core, so a module you distribute is GPL-3.0 too).
   Listing it as verified in `registry.toml` (a submodule under `modules/<name>`)
   follows [ACCEPTANCE.md](ACCEPTANCE.md).
-- **The huri-core and huri-cli versions** this checkout is tested with are in
-  [`versions.env`](versions.env); [RELEASING.md](RELEASING.md) says when they
-  move.
+- **The huri-core version** this checkout is tested with is in
+  [`versions.env`](versions.env); [RELEASING.md](RELEASING.md) says when it
+  moves. huri-cli is not pinned: the installer takes its newest release that
+  supports that core.

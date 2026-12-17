@@ -14,6 +14,24 @@ ifdef HURI_CORE_PATH
 export MYPYPATH := $(HURI_CORE_PATH)
 endif
 
+CRITICAL_FILES = packages/huri-events/* \
+	packages/huri-module-vad/* \
+	packages/huri-module-stt/* \
+	packages/huri-module-tag/* \
+	packages/huri-module-tts/* \
+	packages/huri-module-mov/* \
+	packages/huri-module-emo/huri_emo/module.py \
+	packages/huri-module-emo/huri_emo/aggregator.py \
+	packages/huri-module-rag/huri_rag/rag.py \
+	packages/huri-module-rag/huri_rag/question_aggregator.py \
+	packages/huri-module-rag/huri_rag/qdrant_utils.py \
+	packages/huri-module-rag/huri_rag/memory_maintenance.py
+comma := ,
+empty :=
+space := $(empty) $(empty)
+CRITICAL_PATH = $(subst $(space),$(comma),$(strip $(CRITICAL_FILES)))
+CRITICAL_FLOOR = 75
+
 # Run every check even if an earlier one fails, then fail at the end if any did.
 lint:
 	@rc=0; \
@@ -33,6 +51,22 @@ format:
 test:
 	pytest
 
+# One spoken turn through the curated pipeline (models faked) and the curated
+# events' wire round trip; `make test` leaves them out.
+# tests/benchmarks spans packages; a package's own are in packages/<pkg>/tests/benchmarks.
+BENCH_PATHS = tests/benchmarks $(wildcard packages/*/tests/benchmarks)
+bench:
+	pytest -o addopts= $(BENCH_PATHS) --benchmark-only --benchmark-columns=mean,median,rounds
+
+# Benchmarks against another branch (BASE); SUMMARY is a file to append the tables
+# to; RELEASE (a tag) is also compared, report only.
+BASE ?= origin/dev
+bench-compare:
+	scripts/bench_compare.sh "$(BASE)" "$(SUMMARY)" "$(RELEASE)"
+
+coverage-critical:
+	coverage report --include='$(CRITICAL_PATH)' --skip-covered --fail-under=$(CRITICAL_FLOOR)
+
 # Run lint and test even if lint fails, then fail at the end if either did.
 check:
 	@rc=0; \
@@ -40,4 +74,4 @@ check:
 	$(MAKE) --no-print-directory test || rc=1; \
 	exit $$rc
 
-.PHONY: lint format test check
+.PHONY: lint format test check coverage-critical bench bench-compare

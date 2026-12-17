@@ -140,11 +140,26 @@ class GatedLLM(FakeLLM):
         self.answer_gate = asyncio.Event()
         self.fold_gate = asyncio.Event()
         self.folding = asyncio.Event()
+        self.blocked_question = "a"
+        self.answer_started = asyncio.Event()
+        self.blocked_token = None
+        self.block_before_first_token = False
 
     async def stream(self, query):
         self.log.append(f"start {query.question}")
-        if query.question == "a":
+        if query.question == self.blocked_question:
+            if self.block_before_first_token:
+                self.queries.append(query)
+            elif self.blocked_token is None:
+                async for delta in super().stream(query):
+                    yield delta
+            else:
+                self.queries.append(query)
+                yield self.blocked_token
+            self.answer_started.set()
             await self.answer_gate.wait()
+            self.log.append(f"end {query.question}")
+            return
         async for delta in super().stream(query):
             yield delta
         self.log.append(f"end {query.question}")
@@ -153,6 +168,41 @@ class GatedLLM(FakeLLM):
         self.folding.set()
         await self.fold_gate.wait()
         return await super().fold_into_working_memory(working, turns)
+
+
+class CancellableStream:
+    """Wrap an async iterator with the cancel() interface used by Ray."""
+
+    def __init__(self, iterator):
+        self._iterator = iterator
+        self.cancel_called = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self._iterator.__anext__()
+
+    def cancel(self):
+        self.cancel_called = True
+
+
+class CancellableHandle:
+    """Test handle that mimics Ray's streaming interface."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.stream = SimpleNamespace(remote=self._remote)
+        self.fold_into_working_memory = SimpleNamespace(
+            remote=fake.fold_into_working_memory
+        )
+        self.save_conversation = SimpleNamespace(remote=fake.save_conversation)
+
+    def options(self, **kwargs):
+        return self
+
+    def _remote(self, query):
+        return CancellableStream(self.fake.stream(query))
 
 
 def _harness(fake, **args):
@@ -258,6 +308,150 @@ def test_a_fold_survives_an_interruption_of_the_next_answer():
     assert [m["content"] for m in fake.queries[3].history] == ["c", "re: c"]
 
 
+def test_cancellation_does_not_wait_for_a_blocked_fold():
+    async def session():
+        fake = GatedLLM()
+        fake.answer_gate.set()
+        harness = ModuleHarness(
+            RAG,
+            handle=CancellableHandle(fake),
+            user_id="u",
+        )
+
+        # Fill the six-turn short-term history.
+        for i in range(6):
+            await _ask(harness, f"q{i}")
+
+        # q6 evicts q0 and starts a blocked fold.
+        fold_task = _ask(harness, "q6")
+        await asyncio.wait_for(fake.folding.wait(), 1)
+
+        # Block q7 while the previous fold is still running.
+        fake.blocked_question = "q7"
+        fake.blocked_token = "Hi"
+        fake.answer_gate.clear()
+        answer_task = _ask(harness, "q7")
+        await asyncio.wait_for(fake.answer_started.wait(), 1)
+
+        # Cancellation must not wait for the blocked fold.
+        answer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(answer_task, 1)
+
+        # The interrupted turn must be recorded immediately.
+        assert harness.module.history[-2:] == [
+            {"role": "user", "content": "q7"},
+            {"role": "assistant", "content": "Hi [interrupted]"},
+        ]
+        # Release the fold for clean teardown.
+        fake.fold_gate.set()
+        await fold_task
+        await harness.finalize()
+
+    asyncio.run(session())
+
+
+def test_closing_answer_stream_records_interrupted_response():
+    async def session():
+        fake = GatedLLM()
+        harness = ModuleHarness(
+            RAG,
+            handle=CancellableHandle(fake),
+            user_id="u",
+        )
+
+        fake.answer_gate.set()
+
+        generator = harness.module.process(
+            RAGQuestion(Transcript("What is HuRI?", True), None)
+        )
+
+        # Receive the first token.
+        token = await generator.__anext__()
+        assert token.text == "re: What is HuRI?"
+
+        # Close the generator, triggering GeneratorExit.
+        await generator.aclose()
+
+        assert harness.module.history[-2:] == [
+            {"role": "user", "content": "What is HuRI?"},
+            {
+                "role": "assistant",
+                "content": "re: What is HuRI? [interrupted]",
+            },
+        ]
+
+        await harness.finalize()
+
+    asyncio.run(session())
+
+
+def test_interrupted_answer_is_included_in_the_next_question_history():
+    async def session():
+        fake = GatedLLM()
+        harness = ModuleHarness(
+            RAG,
+            handle=CancellableHandle(fake),
+            user_id="u",
+        )
+
+        fake.blocked_question = "What is HuRI?"
+        fake.blocked_token = "Hi"
+        answer_task = _ask(harness, "What is HuRI?")
+
+        await asyncio.wait_for(fake.answer_started.wait(), 1)
+
+        answer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(answer_task, 1)
+
+        # Ask another question after the interruption.
+        await _ask(harness, "sorry, go on")
+
+        await harness.finalize()
+        return fake
+
+    fake = asyncio.run(session())
+
+    assert fake.queries[-1].history == [
+        {"role": "user", "content": "What is HuRI?"},
+        {"role": "assistant", "content": "Hi [interrupted]"},
+    ]
+
+
+def test_cancellation_before_first_token_records_interrupted_answer():
+    async def session():
+        fake = GatedLLM()
+        harness = ModuleHarness(
+            RAG,
+            handle=CancellableHandle(fake),
+            user_id="u",
+        )
+
+        fake.blocked_question = "What is HuRI?"
+        fake.block_before_first_token = True
+        # Leave blocked_token as None so no token is yielded.
+        answer_task = _ask(harness, "What is HuRI?")
+
+        await asyncio.wait_for(fake.answer_started.wait(), 1)
+
+        answer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(answer_task, 1)
+
+        history = list(harness.module.history)
+
+        await harness.finalize()
+        return history
+
+    history = asyncio.run(session())
+
+    assert history[-2:] == [
+        {"role": "user", "content": "What is HuRI?"},
+        {"role": "assistant", "content": "[interrupted]"},
+    ]
+
+
 class FailingFoldLLM(FakeLLM):
     """FakeLLM whose first fold raises `error`."""
 
@@ -304,6 +498,46 @@ def test_a_fold_that_raised_an_error_is_retried():
     assert fake.folds == [_turn("a") + _turn("b"), _turn("c")]
     assert fake.queries[3].working.notes == ["a", "b"]
     assert [m["content"] for m in fake.queries[3].history] == ["c", "re: c"]
+
+
+@pytest.mark.parametrize("memory", ["short,working", "working"])
+def test_repeated_fold_failures_bound_pending_turns_and_recover(memory, capsys):
+    class UnavailableMemory(FakeLLM):
+        def __init__(self):
+            super().__init__()
+            self.unavailable = True
+            self.attempts = []
+
+        async def fold_into_working_memory(self, working, turns):
+            self.attempts.append(turns)
+            if self.unavailable:
+                raise ConnectionError("replica unreachable")
+            return await super().fold_into_working_memory(working, turns)
+
+    async def session():
+        fake = UnavailableMemory()
+        harness = _harness(fake, max_history_turns=1, memory=memory)
+        for n in range(40):
+            await asyncio.wait_for(_ask(harness, f"question {n}"), 1)
+        failed_attempts = len(fake.attempts)
+        fake.unavailable = False
+        await asyncio.wait_for(_ask(harness, "recovered"), 1)
+        await asyncio.wait_for(_ask(harness, "next"), 1)
+        return fake, failed_attempts
+
+    fake, failed_attempts = asyncio.run(session())
+    # 32 pending exchanges, plus at most one short-term exchange.
+    assert max(len(query.history) for query in fake.queries) <= 66
+    assert max(len(turns) for turns in fake.attempts) <= 64
+    assert len(fake.folds[0]) == 64
+    folded_questions = [m["content"] for m in fake.folds[0] if m["role"] == "user"]
+    assert "question 0" not in folded_questions
+    assert "question 39" in folded_questions
+    assert "question 39" in fake.queries[-1].working.notes
+    assert (
+        capsys.readouterr().out.count("working memory update failed:")
+        == failed_attempts
+    )
 
 
 def test_robots_do_not_wait_for_each_other():

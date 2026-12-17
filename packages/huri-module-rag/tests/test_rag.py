@@ -6,6 +6,7 @@ import pytest
 from huri_events.emotion import Emotion
 from huri_events.question import PartialQuestion, RAGQuestion
 from huri_events.speech import Transcript
+from huri_events.status import Status
 from huri_events.text import Token
 from huri_rag.question_aggregator import QAG
 from huri_rag.rag import RAG
@@ -109,6 +110,11 @@ def test_an_interrupted_rag_answer_stops_on_the_replica():
         with pytest.raises(asyncio.CancelledError):
             await task
         assert stream.cancel_called.is_set()
+        assert rag.history[-2]["role"] == "user"
+        assert rag.history[-2]["content"] == "What is HuRI?"
+
+        assert rag.history[-1]["role"] == "assistant"
+        assert rag.history[-1]["content"] == "Hi [interrupted]"
 
     asyncio.run(run())
 
@@ -148,3 +154,36 @@ def test_the_next_question_is_answered_after_an_interruption():
         assert {"role": "user", "content": "Hello"} in rag.history
 
     asyncio.run(run())
+
+
+class _FailingStream(_RayStream):
+    async def __anext__(self):
+        if self._items:
+            return self._items.pop(0)
+        raise ConnectionError("LLM down")
+
+
+def test_a_failed_answer_still_ends_so_the_client_stops_waiting():
+    async def run():
+        rag = ModuleHarness(RAG, handle=_RayHandle(_FailingStream(["Hel"]))).module
+        out = []
+        with pytest.raises(ConnectionError):
+            async for item in _ask(rag, "What is HuRI?"):
+                out.append(item)
+        return out
+
+    assert asyncio.run(run()) == [Token("Hel", False), Token("", True)]
+
+
+def test_a_status_from_the_deployment_is_passed_on_and_kept_out_of_the_answer():
+    warning = Status("warning", "memory_offline", "no memory", "rag")
+
+    async def run():
+        stream = _RayStream([warning, "Hi"], hang=False)
+        rag = ModuleHarness(RAG, handle=_RayHandle(stream)).module
+        out = [item async for item in _ask(rag, "What is HuRI?")]
+        return rag, out
+
+    rag, out = asyncio.run(run())
+    assert out == [warning, Token("Hi", False), Token("", True)]
+    assert rag.history[-1]["content"] == "Hi"
