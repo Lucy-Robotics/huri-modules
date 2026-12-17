@@ -83,6 +83,10 @@ class StreamingTTS(ModuleWithHandle):
                     token.end,
                 )
                 await self._handle.push_text.remote(sid, token.text, token.end)
+                if token.end:  # the next token starts the next utterance
+                    self._session_id = None
+                    self._audio_q = None
+                    self._stream_task = None
 
             if not opened:
                 return
@@ -109,9 +113,11 @@ class StreamingTTS(ModuleWithHandle):
                 if stream_task is not None:
                     stream_task.cancel()  # interrupted: stop draining
                 # No await before this reset: a second cancel must not skip it.
-                self._session_id = None
-                self._audio_q = None
-                self._stream_task = None
+                # A completed generator can close after another session has opened.
+                if self._session_id == sid:
+                    self._session_id = None
+                    self._audio_q = None
+                    self._stream_task = None
                 if not finished:
                     # shield: a second cancel must not drop the replica cleanup
                     await asyncio.shield(self._handle.end_session.remote(sid))
