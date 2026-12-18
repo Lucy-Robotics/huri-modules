@@ -433,7 +433,11 @@ def main():
     parser = argparse.ArgumentParser(description="HuRI RAG Ingestion Tool")
     parser.add_argument("--user-id", type=str, default=None)
     parser.add_argument("--collection", type=str, default="documents")
-    parser.add_argument("--qdrant-url", type=str, default="http://localhost:6333")
+    parser.add_argument(
+        "--qdrant-url",
+        type=str,
+        default=os.getenv("HURI_QDRANT_URL", "http://localhost:6333"),
+    )
     parser.add_argument(
         "--no-verify-ssl",
         action="store_true",
