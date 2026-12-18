@@ -126,29 +126,29 @@ def test_generated_env_exports_qdrant_url(tmp_path, qdrant_url):
     bash_env_file = bash_path(env_file)
 
     script = textwrap.dedent(f"""\
-                set -euo pipefail
+            set -euo pipefail
 
-                EMBED_MODEL="BAAI/bge-large-en-v1.5"
-                EMBED_URL_EFF=""
-                QDRANT_URL={shlex.quote(qdrant_url)}
+            EMBED_MODEL="BAAI/bge-large-en-v1.5"
+            EMBED_URL_EFF=""
+            QDRANT_URL={shlex.quote(qdrant_url)}
 
-                embed_export="$(printf 'export HURI_EMBED_MODEL=%q\\nexport HURI_EMBED_URL=%q\\nexport HURI_QDRANT_URL=%q' \\
-                "$EMBED_MODEL" "$EMBED_URL_EFF" "$QDRANT_URL")"
+            printf 'export HURI_EMBED_MODEL=%q\\n' "$EMBED_MODEL" \
+                > {shlex.quote(bash_env_file)}
+            printf 'export HURI_EMBED_URL=%q\\n' "$EMBED_URL_EFF" \
+                >> {shlex.quote(bash_env_file)}
+            printf 'export HURI_QDRANT_URL=%q\\n' "$QDRANT_URL" \
+                >> {shlex.quote(bash_env_file)}
 
-                cat >{shlex.quote(bash_env_file)} <<EOF
-                $embed_export
-                EOF
-
-                source {shlex.quote(bash_env_file)}
-                printf '%s' "$HURI_QDRANT_URL"
-            """)
+            source {shlex.quote(bash_env_file)}
+            printf '%s' "$HURI_QDRANT_URL"
+        """)
 
     out = subprocess.run(
-        ["bash", "-c", script],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
 
     assert out.stdout == qdrant_url
 
