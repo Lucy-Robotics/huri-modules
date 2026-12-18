@@ -9,9 +9,11 @@ Nothing here touches the network."""
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -62,9 +64,26 @@ def fake_git(tmp_path, body=UNREACHABLE):
 
 def env_with(bin_dir, **extra):
     env = {k: v for k, v in os.environ.items() if not k.startswith("HURI_")}
-    env.update(PATH=f"{bin_dir}:{env['PATH']}", SSH_ASKPASS="/usr/bin/ksshaskpass")
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        USER=env.get("USER", "testuser"),
+    )
     env.update(extra)
     return env
+
+
+def bash_path(path):
+    path = str(path)
+
+    if os.name == "nt":
+        return subprocess.run(
+            ["cygpath", "-u", path],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    return path
 
 
 def section(text, start, end):
@@ -93,6 +112,45 @@ def git_library(tmp_path, versions):
         + '"$@"\n'
     )
     return script
+
+
+@pytest.mark.parametrize(
+    "qdrant_url",
+    [
+        "https://qdrant.example:6333",
+        "https://qdrant.example/path?token=abc$123&mode=test",
+    ],
+)
+def test_generated_env_exports_qdrant_url(tmp_path, qdrant_url):
+    env_file = tmp_path / "env.sh"
+    bash_env_file = bash_path(env_file)
+
+    script = textwrap.dedent(f"""\
+                set -euo pipefail
+
+                EMBED_MODEL="BAAI/bge-large-en-v1.5"
+                EMBED_URL_EFF=""
+                QDRANT_URL={shlex.quote(qdrant_url)}
+
+                embed_export="$(printf 'export HURI_EMBED_MODEL=%q\\nexport HURI_EMBED_URL=%q\\nexport HURI_QDRANT_URL=%q' \\
+                "$EMBED_MODEL" "$EMBED_URL_EFF" "$QDRANT_URL")"
+
+                cat >{shlex.quote(bash_env_file)} <<EOF
+                $embed_export
+                EOF
+
+                source {shlex.quote(bash_env_file)}
+                printf '%s' "$HURI_QDRANT_URL"
+            """)
+
+    out = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert out.stdout == qdrant_url
 
 
 def test_versions_env_names_only_the_core_ref():
@@ -261,7 +319,7 @@ def test_plan_only_makes_no_network_call(tmp_path, flags):
     repo = installer_copy(tmp_path)
     out = subprocess.run(
         [
-            str(repo / "install.sh"),
+            bash_path(repo / "install.sh"),
             "--plan-only",
             "--profile",
             "cpu",
@@ -297,7 +355,7 @@ def test_the_environment_overrides_versions_env(tmp_path):
     repo = installer_copy(tmp_path, versions="HURI_CORE_REF=dev\n")
     out = subprocess.run(
         [
-            str(repo / "install.sh"),
+            bash_path(repo / "install.sh"),
             "--plan-only",
             "--profile",
             "cpu",
@@ -317,7 +375,7 @@ def test_the_environment_overrides_versions_env(tmp_path):
 
 def test_help_documents_the_cli_switches():
     out = subprocess.run(
-        ["bash", str(INSTALLER), "--help"], capture_output=True, text=True
+        ["bash", bash_path(INSTALLER), "--help"], capture_output=True, text=True
     )
     assert out.returncode == 0
     for word in ("--no-cli", "HURI_CLI_PATH", "versions.env"):
@@ -338,7 +396,7 @@ def test_a_local_checkout_path_is_checked_and_needs_no_git(tmp_path, name, valid
     var = f"HURI_{name.upper()}_PATH"
     out = subprocess.run(
         [
-            str(repo / "install.sh"),
+            bash_path(repo / "install.sh"),
             "--plan-only",
             "--profile",
             "cpu",
@@ -378,7 +436,9 @@ def install_cli(tmp_path, pip_rc):
     script = tmp_path / "cli.sh"
     script.write_text(
         "set -Eeuo pipefail\n"
-        f'PIP="{pip}"; VPY="{sys.executable}"; STATE_DIR="{tmp_path}"\n'
+        f"PIP={shlex.quote(bash_path(pip))}; "
+        f"VPY={shlex.quote(bash_path(sys.executable))}; "
+        f"STATE_DIR={shlex.quote(bash_path(tmp_path))}\n"
         'LOG_FILE=install.log; INSTALL_CLI=1; HURI_CLI_PATH=""; DRY_RUN=0\n'
         "CLI_UNAVAILABLE=0\n"
         'run() { "$@"; }\n'
@@ -387,7 +447,7 @@ def install_cli(tmp_path, pip_rc):
         + section(INSTALLER.read_text(), "install_cli() {", "report_detection() {")
         + 'install_cli -c constraints.txt\necho "CLI_UNAVAILABLE=$CLI_UNAVAILABLE"\n'
     )
-    out = subprocess.run(["bash", str(script)], capture_output=True, text=True)
+    out = subprocess.run(["bash", bash_path(script)], capture_output=True, text=True)
     return out, log.read_text().splitlines()
 
 
@@ -402,7 +462,9 @@ def test_the_client_is_the_newest_release_that_fits_the_installed_core(tmp_path)
     assert out.returncode == 0, out.stderr
     pins = tmp_path / "cli-constraints.txt"
     # Core and events stay as installed: pip may not downgrade them to fit.
-    assert calls == [f"install -c constraints.txt -c {pins} --upgrade huri-cli"]
+    assert calls == [
+        f"install -c constraints.txt -c {bash_path(pins)} --upgrade huri-cli"
+    ]
     assert pins.read_text().split() == installed_pins()
     assert "CLI_UNAVAILABLE=0" in out.stdout
 
@@ -435,7 +497,7 @@ def test_an_unreachable_ref_fails_before_anything_is_installed(tmp_path):
     repo = installer_copy(tmp_path)
     out = subprocess.run(
         [
-            str(repo / "install.sh"),
+            bash_path(repo / "install.sh"),
             "--yes",
             "--profile",
             "cpu",
@@ -487,7 +549,14 @@ def plan_modules(tmp_path, *flags, enabled=None):
         (repo / ".huri-local").mkdir()
         (repo / ".huri-local" / "modules.enabled").write_text(enabled)
     out = subprocess.run(
-        [str(repo / "install.sh"), "--plan-only", "--profile", "cpu", *flags],
+        [
+            "bash",
+            bash_path(repo / "install.sh"),
+            "--plan-only",
+            "--profile",
+            "cpu",
+            *flags,
+        ],
         cwd=repo,
         env=env_with(bin_dir),
         stdin=subprocess.DEVNULL,
@@ -592,7 +661,7 @@ def test_an_unlisted_enabled_module_is_not_given_to_module_requirements(tmp_path
         head + "P_MODULES=rag,servo P_UNLISTED=servo\nserved_modules_listed\n"
     )
     out = subprocess.run(
-        ["bash", str(script)],
+        ["bash", bash_path(script)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -611,7 +680,7 @@ def client_config_for(tmp_path, modules, unlisted="", engine="piper"):
         + "client_config\n"
     )
     out = subprocess.run(
-        ["bash", str(script)],
+        ["bash", bash_path(script)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -739,7 +808,10 @@ INSTALL_LINE = {
     "zypper": "sudo zypper install -y git zstd",
 }
 QUERY_TOOL = {"dnf": "rpm", "apt": "dpkg-query", "pacman": "pacman", "zypper": "rpm"}
-needs_sudo = pytest.mark.skipif(os.geteuid() == 0, reason="root does not use sudo")
+needs_sudo = pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="system package manager tests require a non-root Unix environment",
+)
 
 
 def system_stage(tmp_path, mgr, missing, no_tools=()):
@@ -775,7 +847,9 @@ def system_stage(tmp_path, mgr, missing, no_tools=()):
         "install_system_packages\n"
     )
     env = env_with(bin_dir, MISSING=" ".join(missing), NO_TOOLS=" ".join(no_tools))
-    out = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
+    out = subprocess.run(
+        ["bash", bash_path(script)], capture_output=True, text=True, env=env
+    )
     return out, log.read_text().splitlines()
 
 
@@ -841,12 +915,13 @@ def plan_on_amd(tmp_path, vram_mb, rocm=True, args=("--plan-only",), pkg_mgr="dn
     )
     script.write_text(head + fakes + 'main "$@"\n')
     out = subprocess.run(
-        [str(repo / "install.sh"), *args, "--profile", "amd"],
+        ["bash", bash_path(repo / "install.sh"), *args, "--profile", "amd"],
         cwd=repo,
         env=env_with(bin_dir),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=60,
     )
     assert out.returncode == 0, out.stdout + out.stderr
@@ -950,7 +1025,14 @@ def plan_on(tmp_path, total_mb, free_mb, *flags, plan_env=None):
     )
     script.write_text(head + fakes + 'main "$@"\n')
     out = subprocess.run(
-        [str(repo / "install.sh"), "--plan-only", "--profile", "cpu", *flags],
+        [
+            "bash",
+            bash_path(repo / "install.sh"),
+            "--plan-only",
+            "--profile",
+            "cpu",
+            *flags,
+        ],
         cwd=repo,
         env=env_with(bin_dir),
         stdin=subprocess.DEVNULL,

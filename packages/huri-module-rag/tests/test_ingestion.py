@@ -81,6 +81,61 @@ def test_cli_passes_ssl_setting_to_remote_embedder(
     assert isinstance(observed["model"], FakeRemoteEmbedder)
 
 
+@pytest.mark.parametrize(
+    ("env_url", "cli_url", "expected_url"),
+    [
+        ("https://qdrant.example:6333", None, "https://qdrant.example:6333"),
+        (
+            "https://qdrant.example:6333",
+            "http://localhost:6333",
+            "http://localhost:6333",
+        ),
+        (None, None, "http://localhost:6333"),
+    ],
+)
+def test_cli_qdrant_url_configuration(monkeypatch, env_url, cli_url, expected_url):
+    observed = {}
+
+    class FakeRemoteEmbedder:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    def make_qdrant_client(url, verify_ssl):
+        observed["qdrant_url"] = url
+        return object()
+
+    def run_text(args, client, model, user_id):
+        pass
+
+    if env_url is None:
+        monkeypatch.delenv("HURI_QDRANT_URL", raising=False)
+    else:
+        monkeypatch.setenv("HURI_QDRANT_URL", env_url)
+
+    argv = [
+        "ingestion",
+        "--user-id",
+        "test-user",
+        "--embedding-url",
+        "https://embedding.example",
+    ]
+
+    if cli_url is not None:
+        argv.extend(["--qdrant-url", cli_url])
+
+    argv.extend(["text", "unused.txt"])
+
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(ingestion, "get_user_id", lambda user_id: user_id)
+    monkeypatch.setattr(ingestion, "RemoteEmbedder", FakeRemoteEmbedder)
+    monkeypatch.setattr(ingestion, "cmd_text", run_text)
+    monkeypatch.setattr(qdrant_utils, "make_qdrant_client", make_qdrant_client)
+
+    ingestion.main()
+
+    assert observed["qdrant_url"] == expected_url
+
+
 def test_remote_embedder_normalizes_the_returned_vector(monkeypatch):
     observed = {}
 
