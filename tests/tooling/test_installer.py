@@ -144,11 +144,11 @@ def test_generated_env_exports_qdrant_url(tmp_path, qdrant_url):
         """)
 
     out = subprocess.run(
-            ["bash", "-c", script],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
     assert out.stdout == qdrant_url
 
