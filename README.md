@@ -240,6 +240,7 @@ The installer, the Docker images and CI all read that one file
 | 0.1.x | 0.4.x |
 | 0.2.x | 0.4.x |
 | 0.3.x | 0.5.x |
+| 0.4.x | 0.5.x |
 
 CI tests every change against the pinned core (blocking) and against
 huri-core's `dev` branch (non-blocking), so a breaking core change shows up
@@ -519,7 +520,7 @@ the modules picked are installed, so the server sees nothing else
 
 ```sh
 # a server with three modules (each module brings huri-core[server] and huri-events)
-pip install "huri-modules[vad,stt,tts]==0.3.0"
+pip install "huri-modules[vad,stt,tts]==0.4.0"
 # a client: the SDK, the curated topics and the reference CLI (no Ray)
 pip install "huri-core[client]>=0.5,<0.6" "huri-events>=0.3,<0.5" huri-cli
 ```
@@ -551,7 +552,7 @@ pip install "huri-core[server] @ $CORE" \
 From git, give huri-core, huri-events and huri-cli as git URLs on the same
 command line as what depends on them, so pip takes them from git and not from
 an index. Use release tags, a huri-core `0.5.x` with a
-huri-modules `0.3.x` (see [Versions](#versions-and-compatibility)); without a
+huri-modules `0.4.x` (see [Versions](#versions-and-compatibility)); without a
 ref pip takes the repository's default branch. `[server]` is Ray Serve + FastAPI and the pins that
 keep them working; each module package declares its own dependencies, and the
 GPU ones ship `requirements-<variant>[.<module>].txt` pins next to it.

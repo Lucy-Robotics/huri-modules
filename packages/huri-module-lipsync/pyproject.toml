@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "huri-module-lipsync"
-version = "0.1.0"
+version = "0.2.0"
 description = "HuRI module: lip sync, ARKit blend shapes from the voice (LAM Audio2Expression), on a GPU or a CPU"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ lam = [
   "huggingface_hub>=0.23,<1",
   "scipy>=1.11,<2",
 ]
-piper = ["huri-module-tts[piper]>=0.3,<0.4", "piper-tts>=1.8,<1.9"]
+piper = ["huri-module-tts[piper]>=0.3,<0.5", "piper-tts>=1.8,<1.9"]
 dev = ["pytest>=8", "black>=24", "isort>=5", "flake8>=7", "flake8-pyproject>=1.2"]
 
 [project.entry-points."huri.modules"]
