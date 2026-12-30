@@ -705,7 +705,7 @@ def test_cmd_pdf_folder_finds_pdfs_whatever_the_extension_case(
 
     ingested = _run_cmd_pdf_on_folder(monkeypatch, tmp_path)
 
-    # The exact order: sub-folders' files first, as sorted by path (not by name).
+    # Sorted by POSIX path text: "2024/" first (digits), then capitals, then lowercase.
     assert ingested == ["Releve.Pdf", "Facture-2025-03.PDF", "contrat.pdf"]
     assert "from 3 PDF(s)" in capsys.readouterr().out
 

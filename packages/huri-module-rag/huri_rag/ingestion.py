@@ -207,11 +207,15 @@ def cmd_pdf(args, client, model, _user_id):
     for path in args.files:
         p = Path(path)
         if p.is_dir():
+            # Sorted by POSIX path text, so every platform ingests in the same order.
             files.extend(
                 sorted(
-                    f
-                    for f in p.rglob("*")
-                    if f.is_file() and f.suffix.lower() == ".pdf"
+                    (
+                        f
+                        for f in p.rglob("*")
+                        if f.is_file() and f.suffix.lower() == ".pdf"
+                    ),
+                    key=Path.as_posix,
                 )
             )
         elif p.suffix.lower() == ".pdf":
