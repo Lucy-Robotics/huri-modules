@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "huri-module-vad"
-version = "0.3.0"
+version = "0.4.0"
 description = "HuRI module: Voice activity detection (WebRTC VAD): microphone frames in, speech segments out"
 readme = "README.md"
 requires-python = ">=3.10"
