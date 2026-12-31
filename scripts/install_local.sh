@@ -874,10 +874,8 @@ for d in ("huri-core", "huri-events"): print(f"{d}=={v(d)}")' >"$pins"
     # No older huri-cli left behind that rejects this core.
     run "$PIP" uninstall -y huri-cli || true
     CLI_UNAVAILABLE=1
-    local installed_constraints
-    installed_constraints="$("$VPY" -c \
-    'import sys; print(" ".join(open(sys.argv[1]).read().split()))' "$pins")"
-    warn "no huri-cli release on PyPI supports $installed_constraints (or PyPI is unreachable, see $LOG_FILE): installed without the client"
+    warn "no huri-cli release on PyPI supports $(tr '\n' ' ' <"$pins")(or PyPI" \
+      "is unreachable, see $LOG_FILE): installed without the client"
   fi
 }
 
@@ -2758,7 +2756,7 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 "
   fi
 
-  # The embedding model/endpoint and Qdrant URL used by the RAG Serve config.
+  # These values land in a sourced file, so use shell-safe quoting.
   local embed_export
   embed_export="$(printf 'export HURI_EMBED_MODEL=%q\nexport HURI_EMBED_URL=%q\nexport HURI_QDRANT_URL=%q' \
     "$EMBED_MODEL" "$EMBED_URL_EFF" "$QDRANT_URL")"
@@ -2771,7 +2769,7 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 #     python -m huri_rag.ingestion --help     # feed the RAG memory
 export HURI_ROOT="$REPO_ROOT"
 export HURI_STATE="$STATE_DIR"
-# The embedding model/endpoint the Serve config's rag uses, for ingestion.
+# The embedding model/endpoint and Qdrant URL used by RAG ingestion.
 $embed_export
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"

@@ -91,6 +91,7 @@ def test_cli_passes_ssl_setting_to_remote_embedder(
             "http://localhost:6333",
         ),
         (None, None, "http://localhost:6333"),
+        ("", None, "http://localhost:6333"),
     ],
 )
 def test_cli_qdrant_url_configuration(monkeypatch, env_url, cli_url, expected_url):

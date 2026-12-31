@@ -436,7 +436,7 @@ def main():
     parser.add_argument(
         "--qdrant-url",
         type=str,
-        default=os.getenv("HURI_QDRANT_URL", "http://localhost:6333"),
+        default=os.getenv("HURI_QDRANT_URL") or "http://localhost:6333",
     )
     parser.add_argument(
         "--no-verify-ssl",
