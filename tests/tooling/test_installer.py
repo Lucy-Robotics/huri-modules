@@ -66,6 +66,7 @@ def env_with(bin_dir, **extra):
     env.update(extra)
     return env
 
+
 def section(text, start, end):
     """The lines of the installer from the one starting with `start` up to (not
     including) the next one starting with `end`."""
