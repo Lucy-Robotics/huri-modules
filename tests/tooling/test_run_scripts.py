@@ -177,6 +177,20 @@ def test_env_sh_quotes_the_embedding_values(tmp_path):
     assert sourced(state, "HURI_EMBED_MODEL", "HURI_EMBED_URL") == ["my model;x", ""]
 
 
+def test_env_sh_exports_qdrant_url(tmp_path):
+    state = generate(tmp_path)
+    assert sourced(state, "HURI_QDRANT_URL") == ["http://qdrant.example:6333"]
+
+
+def test_env_sh_quotes_the_qdrant_url(tmp_path):
+    qdrant_url = "https://u:p@q.example/?t=a$1&x=y z;'k'"
+    state = generate(
+        tmp_path,
+        QDRANT_URL="https://u:p@q.example/?t=a\\$1&x=y z;'k'",
+    )
+    assert sourced(state, "HURI_QDRANT_URL") == [qdrant_url]
+
+
 def test_stop_stops_the_ray_head_start_started(tmp_path, fakes):
     fake, log, env = fakes
     state = generate(tmp_path)

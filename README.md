@@ -385,8 +385,23 @@ python -m huri_rag.ingestion --user-id __shared__ \
   ${HURI_EMBED_URL:+--embedding-url "$HURI_EMBED_URL" --chunking fixed} ...
 ```
 
-`env.sh` exports `HURI_EMBED_MODEL` and `HURI_EMBED_URL`, the values the server
-uses. `--embedding-url` (an OpenAI-compatible endpoint) only works with
+`env.sh` exports `HURI_EMBED_MODEL`, `HURI_EMBED_URL` and `HURI_QDRANT_URL`,
+the values used by the server. The ingestion CLI automatically uses
+`HURI_QDRANT_URL` for its Qdrant connection. If `HURI_QDRANT_URL` is unset,
+the CLI defaults to http://localhost:6333.
+
+To override the configured Qdrant endpoint for an individual ingestion run,
+pass `--qdrant-url` explicitly:
+
+```sh
+python -m huri_rag.ingestion \
+  --qdrant-url https://qdrant.example.lan \
+  ...
+```
+
+An explicit `--qdrant-url` takes precedence over `HURI_QDRANT_URL`.
+
+`--embedding-url` (an OpenAI-compatible endpoint) only works with
 `--chunking fixed`; when `HURI_EMBED_URL` is empty the model runs locally as a
 SentenceTransformer and the `${...}` part expands to nothing.
 

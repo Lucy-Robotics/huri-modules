@@ -2756,10 +2756,10 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 "
   fi
 
-  # %q: the values land in a sourced file. Empty URL = local SentenceTransformer.
+  # These values land in a sourced file, so use shell-safe quoting.
   local embed_export
-  embed_export="$(printf 'export HURI_EMBED_MODEL=%q\nexport HURI_EMBED_URL=%q' \
-    "$EMBED_MODEL" "$EMBED_URL_EFF")"
+  embed_export="$(printf 'export HURI_EMBED_MODEL=%q\nexport HURI_EMBED_URL=%q\nexport HURI_QDRANT_URL=%q' \
+    "$EMBED_MODEL" "$EMBED_URL_EFF" "$QDRANT_URL")"
 
   write_file "$STATE_DIR/env.sh" <<EOF
 # shellcheck shell=bash
@@ -2769,7 +2769,7 @@ export HSA_OVERRIDE_GFX_VERSION=$GFX_OVERRIDE
 #     python -m huri_rag.ingestion --help     # feed the RAG memory
 export HURI_ROOT="$REPO_ROOT"
 export HURI_STATE="$STATE_DIR"
-# The embedding model/endpoint the Serve config's rag uses, for ingestion.
+# The embedding model/endpoint and Qdrant URL used by RAG ingestion.
 $embed_export
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
